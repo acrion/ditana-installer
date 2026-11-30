@@ -57,12 +57,15 @@ sub copy-files-into-chroot-before-pacstrap() is export {
 #| anything rsync creates the source's mode masked by the umask -- so it can
 #| only ever take bits away, never add them.
 #|
-#| Neither half of that holds here. The umask is 027, because the installer
-#| starts from a login shell and login.defs says so. And the source is a git
-#| checkout, in which directory modes are not recorded at all: they are
-#| whatever the umask of the shell that cloned the repository happened to be,
-#| so /usr comes out 0750 on one build host and 0755 on another, from the same
-#| commit.
+#| One half of that remains valid today. The umask is 022, as the installer
+#| starts from a login shell and the login.defs on the medium specifies this;
+#| the 027 that Ditana sets by default is written by chroot-install.sh, and
+#| solely within the installed system. The copy does not rely on this,
+#| however, and tests/installer/before-pacstrap-modes.t runs it under 027.
+#| The other half cannot be relied on. The source is a git checkout, in which
+#| directory modes are not recorded at all: they are whatever the umask of
+#| the shell that cloned the repository happened to be, so /usr comes out
+#| 0750 on one build host and 0755 on another, from the same commit.
 #|
 #| 0750 on /usr is not a small thing. pacstrap installs into a /usr that
 #| already exists, and pacman does not change the permissions of a directory
@@ -96,13 +99,34 @@ sub copy-files-into-chroot-after-pacstrap() is export {
 
         if $src.IO.e {
             my $dest-dir = $dest.IO.dirname;
-            run-and-echo("mkdir", "-p", $dest-dir) unless $dest-dir.IO.d;
+            run-and-echo(|after-pacstrap-mkdir($dest-dir)) unless $dest-dir.IO.d;
             run-and-echo("cp", "--preserve=mode,timestamps", $src, $dest);
             Logging.log("Copied $src to $dest");
         } else {
             die "File $src does not exist (required by settings)";
         }
     }
+}
+
+#| The command copy-files-into-chroot-after-pacstrap runs when the directory
+#| a file is destined for does not exist yet, as the argument list to run.
+#| It creates that directory and every missing one above it.
+#|
+#| As in before-pacstrap-rsync, the mode is stated rather than left to the
+#| umask. `mkdir -p` assigns to every directory it creates the mode
+#| remaining after the umask is applied, and its --mode reaches only the
+#| final directory in the chain: the intermediate ones still get the umask's
+#| setting. Thus, each missing directory is named, from the top down, and
+#| each is assigned 0755. A directory that already exists is not named, and
+#| retains its current mode.
+sub after-pacstrap-mkdir(Str $dir) is export {
+    my @missing;
+    my $path = $dir.IO;
+    until $path.d {
+        @missing.unshift(~$path);
+        $path .= parent;
+    }
+    'mkdir', '--mode=0755', |@missing;
 }
 
 #| Put one `key=value` into an os-release file, replacing what is there.

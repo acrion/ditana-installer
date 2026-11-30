@@ -37,18 +37,23 @@ sub mode-of($path) {
     $out;
 }
 
-# 027 is the umask the installer really runs with, and a checkout made under
-# it has directories a group member cannot enter and others cannot see at all.
-run('sh', '-c', "umask 027; mkdir -p '{$source.absolute}/usr/lib' '{$target.absolute}'"
+# 077 is the strictest umask that Ditana offers. A build host running
+# Ditana may use it, and a checkout made there features directories that
+# neither the group nor others are permitted to enter.
+run('sh', '-c', "umask 077; mkdir -p '{$source.absolute}/usr/lib' '{$target.absolute}'"
               ~ " && printf 'NAME=\"Ditana GNU/Linux\"\\n' > '{$source.absolute}/usr/lib/os-release'"
               ~ " && printf '#!/bin/sh\\n' > '{$source.absolute}/usr/lib/probe.sh'"
               ~ " && chmod u+x '{$source.absolute}/usr/lib/probe.sh'", :out, :err);
 
-is mode-of($source.child('usr').absolute), '750',
+is mode-of($source.child('usr').absolute), '700',
     'the source really is a checkout of the kind that caused this';
 
+# 027 is not the umask with which the installer operates: the login.defs on the
+# medium says 022, and chroot-install.sh writes Ditana's default of 027 solely
+# into the installed system. The copy nevertheless operates under 027,
+# guaranteeing correctness regardless of the medium's umask.
 my @rsync = before-pacstrap-rsync($source.absolute, $target.absolute);
-my $proc = run(|@rsync, :out, :err);
+my $proc = run('sh', '-c', 'umask 027 && exec "$@"', 'sh', |@rsync, :out, :err);
 $proc.out.slurp(:close);
 $proc.err.slurp(:close);
 is $proc.exitcode, 0, 'the copy succeeds';
