@@ -20,5 +20,7 @@ file_permissions=(
   ["/root/.automated_script.sh"]="0:0:755"
   ["/root/.gnupg"]="0:0:700"
   ["/usr/local/bin/choose-mirror"]="0:0:755"
+  ["/usr/local/bin/ditana-config-drive"]="0:0:755"
+  ["/usr/local/bin/ditana-report"]="0:0:755"
   ["/usr/local/bin/livecd-sound"]="0:0:755"
 )

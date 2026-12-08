@@ -81,6 +81,8 @@ cd airootfs/root
 
 The installer may proceed without any user present at the keyboard: an answer file pre-supplies the inputs it would otherwise request. This is the method used by the nightly test installation, and how a hosting provider would set up Ditana. See [`docs/unattended-installation.md`](./docs/unattended-installation.md).
 
+A machine with no monitor at all is covered as well. The config drive that carries the answer file can also carry ssh public keys. With them, root can log into the live system and the new user into the installed one, and nothing has to be typed at the machine. Whatever the live system sees and whatever stops an installation is written to the stick, where another computer can read it. The same document describes this.
+
 ## Where the packages come from
 
 The packages this installer pulls in are not Arch packages. Ditana keeps a repository of its own, roughly sixty packages rebuilt from their upstream recipes, signed and published only as a complete set. Anything that changes which packages exist, what they are called or what they depend on must happen there, and the pipeline that performs it is a repository of its own with its own review gate and its own tests.

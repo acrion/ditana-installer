@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+
+# Copyright (c) 2026 acrion innovations GmbH
+# Authors: Stefan Zipproth, s.zipproth@acrion.ch
+#
+# This file is part of Ditana Installer, see
+# https://github.com/acrion/ditana-installer and https://ditana.org/installer.
+#
+# Ditana Installer is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# Ditana Installer is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with Ditana Installer. If not, see <https://www.gnu.org/licenses/>.
+
+# Tests for airootfs/root/.zprofile, which starts the installer when root logs
+# in. It is sourced by zsh in a scratch home whose run-ditana-installer.sh is a
+# stand-in that only records that it was started.
+#
+# Why it exists: run-ditana-installer.sh ends any installer that runs before
+# it starts its own. Once a config drive can let root in by ssh key, an ssh
+# login is an ordinary event -- and if it started the installer, it would end
+# the one on the console, in the middle of an unattended installation.
+
+set -uo pipefail
+
+HERE="$(cd "$(dirname "$0")" && pwd)"
+ZPROFILE="$HERE/../../../airootfs/root/.zprofile"
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
+command -v zsh >/dev/null || { echo "SKIP: zsh is missing"; exit 0; }
+
+pass=0; fail=0
+ok() { printf '  ok   %s\n' "$1"; pass=$((pass+1)); }
+no() { printf '  FAIL %s\n' "$1"; fail=$((fail+1)); }
+
+home="$WORK/root"
+mkdir -p "$home/bind-mount/root" "$home/.raku/bin"
+for f in main.raku json-kdl-converter bind-mount/root/enable-ditana.sh bind-mount/root/chroot-install.sh \
+         bind-mount/root/sign-ditana.sh .raku/bin/s6; do
+    : > "$home/$f"
+done
+printf 'echo started >> "%s"\n' "$WORK/started" > "$home/run-ditana-installer.sh"
+
+login() {
+    rm -f "$WORK/started"
+    OUT="$(cd "$home" && env -i HOME="$home" PATH="/usr/bin:/bin" "$@" zsh -c "source '$ZPROFILE'" 2>&1)"
+}
+
+login
+[[ -f $WORK/started ]] && ok "the console's login starts the installer" || no "the console's login starts the installer"
+
+login SSH_CONNECTION="192.0.2.1 50000 192.0.2.2 22"
+[[ ! -f $WORK/started ]] && ok "a login by ssh does not: it would end the installer on the console" \
+                         || no "a login by ssh does not: it would end the installer on the console"
+[[ $OUT == *"tmux attach -t ditana"* && $OUT == *"systemctl restart getty@tty1"* ]] \
+    && ok "it says how to reach the installer instead" || no "it says how to reach the installer instead"
+
+echo
+echo "--- $pass passed, $fail failed"
+(( fail == 0 ))

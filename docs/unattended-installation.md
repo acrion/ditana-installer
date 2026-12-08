@@ -7,7 +7,7 @@ An answer file predefines what the installer would normally inquire about. Each 
 The first of these that exists takes precedence.
 
 1. `ditana.autoinstall=<URL|path>` on the kernel command line. This is the method a hosting provider employs: it endures PXE and requires no altered image. A URL is retrieved via `curl`; if the retrieval fails the execution halts instead of proceeding from another source.
-2. A filesystem marked `DITANA_AUTO` on any connected device, containing `autoinstall.kdl` in its root directory. The config drive pattern – attach a minor image alongside the installation medium and modify nothing else. `make-config-drive` within this repository produces one.
+2. A filesystem marked `DITANA_AUTO` on any connected device, containing `autoinstall.kdl` in its root directory. This is the config drive pattern: you attach a small image alongside the installation medium and modify nothing else. `make-config-drive` in this repository produces one. The same drive can carry ssh keys instead of an answer file or beside it (see [A machine without a console](#a-machine-without-a-console)).
 3. `autoinstall.kdl` adjacent to the installer. In an ISO it resides at `/root/autoinstall.kdl`; in a simulated run initiated from a checkout it is the file situated next to `main.raku`.
 
 ## The format
@@ -72,6 +72,45 @@ In simulation mode, where there is no command line of its own, `DITANA_SERIAL_CO
 
 The device is opened solely to write that message, and the attempt is given up after five seconds. A port that exists on paper but accepts nothing must not turn an installation that stopped into one that says nothing at all.
 
+## A machine without a console
+
+A server often has no monitor, and with no keyboard either, nobody can type at it. Without a way in, an unattended installation that stops is a machine nobody can learn anything from. Two things change that, and both come from the config drive.
+
+### ssh keys on the config drive
+
+An `authorized_keys` file on the config drive lets root log into the live system by ssh with those keys. Without the file, ssh into the live system needs a root password, and setting one needs a console. The installer also gives the same keys to the user it creates. A server installed this way can be reached with the key right after its first boot, not only with the password from the answer file. This happens only when OpenSSH is part of the installation (`install-openssh`, on by default).
+
+```bash
+./make-config-drive --ssh-key ~/.ssh/id_ed25519.pub examples/autoinstall-server.kdl ditana-auto.img
+```
+
+`--ssh-key` may be given more than once, and a file may hold several keys. Each line is checked when the drive is made. A line that is not an OpenSSH public key is refused, and so is a private key: the `.pub` beside it was meant, and a private key on a stick is a key given away. The live system checks the keys once more and writes down the fingerprints of those it accepted.
+
+The drive is applied whenever it appears, at boot or plugged in later, by `ditana-config-drive.service`. The live system calls itself `ditanaiso` and announces that name by mDNS, so `ssh root@ditanaiso.local` usually reaches it. Otherwise the router's list of clients has its address, and so does the report on the stick.
+
+### Looking before installing
+
+A config drive with keys and no answer file lets you in without starting an installation. The installer then waits on the console for somebody, exactly as it does on a machine with a monitor. A login by ssh gives a shell and leaves that installer alone. Meanwhile you can look at the machine over ssh: its disks and their SMART values, what is on them, its firmware and its management controller (`ipmitool` is on the medium). When you are ready, there are two ways on:
+
+- Place an answer file at `/root/autoinstall.kdl` and run `systemctl restart getty@tty1`. The installer on the console starts over, finds the file and runs unattended.
+- Answer the installer's dialogs yourself, over ssh: `tmux attach -t ditana`.
+
+### Reports on the stick
+
+When a config drive is attached, the live system writes its state to the *diagnosis medium*. It does so once at boot, again once the network is up (or has failed to come up within three minutes), when an installation stops, and when it has finished. Without a config drive the installer writes no reports at all: somebody is watching that installation. The diagnosis medium is a FAT partition labelled `DITANA_DIAG`. Where there is none, a stick written with `dd` gets one in its free space behind the image. This is the same partition the rescue system keeps its boot diagnosis in, and any other stick or partition with that label serves just as well. A machine that cannot be reached can thus be understood afterwards: pull the stick and read it on another computer.
+
+Without a config drive the stick is not changed. Only a `DITANA_DIAG` partition that is already there is written to.
+
+Each machine gets a folder named after what its firmware calls it, for example `live-FUJITSU_PRIMERGY_TX1330_M3_YMDL007368`. In it, `latest.txt` is the newest report. Each report is also kept by its time and stage, together with the installer's logs. A report holds:
+
+- the network: links, addresses and routes;
+- whether sshd runs, its host key fingerprints, and what became of the config drive's keys;
+- the disks, md arrays and SMART health;
+- the management controller, where the firmware describes one: how its network is set up (address, DHCP, VLAN), its fans, temperatures and event log, all read from inside the machine without a password;
+- the units that failed and the errors in the journal.
+
+It holds nothing secret: of the config drive only the fingerprints of the keys appear, never the answer file, and anything shaped like a password hash is taken out of the report and of the logs copied beside it. A line of `authorized_keys` that is not a key is named by its number, not by what it holds. Every report is also kept in `/run/ditana/reports`, and `ditana-report --print` writes one at any time and shows it.
+
 ## Passwords
 
 The password for the user account is requested by a dialog within the chroot, which the installer’s own gate cannot access. An unattended run would stall there indefinitely, with the whole system already in place. So the answer file carries it, in a block of its own:
@@ -115,7 +154,7 @@ Nine settings and one password hash, and each one of them serves a purpose:
 | Setting | Why it cannot be left out |
 |---|---|
 | `user-name` | Empty until someone inputs one. |
-| `install-disk` | No disk may be wiped by assumption. The name is validated against the disks this device possesses. |
+| `install-disk` | No disk may be wiped by assumption. The name is validated against the disks this device possesses. Whatever the live system has built on that disk is released before the disk is wiped. That covers md arrays from a NAS (incomplete ones too) and LVM volumes on them. A member of such an array on another disk is left alone. |
 | `bootloader-partition` | `new` creates a fresh EFI partition on `install-disk`. Omit it on a machine that already boots something – then the installer halts and queries, rather than producing another unbootable system. |
 | `profile-server` | The profile that installs no desktop environment. Naming it unsets the other four. |
 | `timezone`, `locale`, `keymap-layout`, `keymap-variant` | The installer derives these from the network address, which is the incorrect origin for a machine in a data centre. |
@@ -145,11 +184,26 @@ qemu-system-x86_64 -enable-kvm -m 4G \
     -cdrom out/Ditana-*-x86_64.iso
 ```
 
+With a key on the config drive and a disk for the reports, the guest can also be reached and read the way a machine without a monitor would be:
+
+```bash
+./make-config-drive --ssh-key ~/.ssh/id_ed25519.pub --output keys.img
+truncate -s 64M diag.img && mkfs.fat -n DITANA_DIAG diag.img
+qemu-system-x86_64 -enable-kvm -m 4G \
+    -drive file=ditana-test.qcow2,format=qcow2 \
+    -drive file=keys.img,format=raw,if=virtio -drive file=diag.img,format=raw,if=virtio \
+    -nic user,hostfwd=tcp:127.0.0.1:2222-:22 \
+    -cdrom out/Ditana-*-x86_64.iso
+ssh -p 2222 root@127.0.0.1
+mdir -i diag.img -/ ::      # the reports, read without mounting anything
+```
+
 ## Why an answer file and not a script
 
 The process might have been a script triggering keystrokes. It is an answer file due to the second function it performs: enabling automated Ditana deployments at a hosting provider. This requirement shapes every aspect of the architecture – the file must be accessible from the kernel command line to endure PXE, and the installer must be able to reject a typo rather than act on it. The nightly test deployment and a provisioning system represent the same mechanism, which is the sole means by which the first one verifies what the second one does.
 
 ## What is not covered yet
 
+- ssh keys for a machine that boots from the network. The answer file can come from a URL on the kernel command line, but the keys come only from a config drive.
 - An encrypted root. `encrypt-root-partition #true` reaches a passphrase box and stops there. Unlike the account password, a LUKS passphrase cannot be a hash -- the disk needs the passphrase itself -- so the same answer is not available, and no other one has been settled on.
 - A post-installation hook a provider could hand over to. The block does not exist; naming it is rejected rather than ignored.

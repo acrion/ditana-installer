@@ -19,12 +19,21 @@
 # You should have received a copy of the GNU General Public License
 # along with Ditana Installer. If not, see <https://www.gnu.org/licenses/>.
 
-# Build a config drive: a small FAT image labelled DITANA_AUTO carrying one
-# answer file. Attach it beside the installation medium and the installer
-# finds it -- no modified ISO, no kernel command line, nothing else changed.
+# Build a config drive: a small FAT image labelled DITANA_AUTO. Attach it beside
+# the installation medium and the live system finds it -- no modified ISO, no
+# kernel command line, nothing else changed. It carries either or both of:
+#
+#   - an answer file, with which the installer runs unattended;
+#   - ssh public keys, with which root can log into the live system by ssh,
+#     and which the installer gives to the user it creates. That is how a
+#     machine without a monitor is reached: nothing has to be typed at it.
 #
 #     ./make-config-drive examples/autoinstall-server.kdl ditana-auto.img
+#     ./make-config-drive --ssh-key ~/.ssh/id_ed25519.pub examples/autoinstall-server.kdl ditana-auto.img
+#     ./make-config-drive --ssh-key ~/.ssh/id_ed25519.pub --output ditana-auto.img
 #     qemu-system-x86_64 ... -drive file=ditana-auto.img,format=raw
+#
+# Written to a USB stick with dd, the image works the same on real hardware.
 #
 # mkfs.fat and mcopy write the image without mounting it, so this needs no
 # root. That is the point: the nightly test loop builds one per run, and a
@@ -32,34 +41,115 @@
 
 set -euo pipefail
 
-ANSWER_FILE="${1:-}"
-IMAGE="${2:-ditana-auto.img}"
+usage() {
+    cat >&2 <<'EOF'
+usage: make-config-drive [--ssh-key PUBLIC_KEY_FILE]... [--output IMAGE] [ANSWER_FILE [IMAGE]]
 
-if [[ -z "$ANSWER_FILE" ]]; then
-    echo "usage: $(basename "$0") <answer-file.kdl> [image]" >&2
+  ANSWER_FILE      an answer file (autoinstall.kdl): the installer runs unattended
+  --ssh-key FILE   a file of OpenSSH public keys (id_ed25519.pub, authorized_keys);
+                   may be given more than once
+  --output IMAGE   the image to write (default ditana-auto.img)
+
+At least an answer file or one key is needed.
+EOF
     exit 1
+}
+
+ANSWER_FILE=""
+IMAGE=""
+KEY_FILES=()
+POSITIONAL=()
+while (( $# )); do
+    case "$1" in
+        --ssh-key)   (( $# >= 2 )) || usage; KEY_FILES+=("$2"); shift 2 ;;
+        --ssh-key=*) KEY_FILES+=("${1#*=}"); shift ;;
+        --output)    (( $# >= 2 )) || usage; IMAGE="$2"; shift 2 ;;
+        --output=*)  IMAGE="${1#*=}"; shift ;;
+        -h|--help)   usage ;;
+        -*)          echo "unknown option $1" >&2; usage ;;
+        *)           POSITIONAL+=("$1"); shift ;;
+    esac
+done
+(( ${#POSITIONAL[@]} <= 2 )) || usage
+ANSWER_FILE="${POSITIONAL[0]:-}"
+if [[ -n ${POSITIONAL[1]:-} ]]; then
+    if [[ -n $IMAGE ]]; then
+        echo "The image is named twice: --output $IMAGE and ${POSITIONAL[1]}." >&2
+        exit 1
+    fi
+    IMAGE="${POSITIONAL[1]}"
+fi
+IMAGE="${IMAGE:-ditana-auto.img}"
+
+if [[ -z $ANSWER_FILE && ${#KEY_FILES[@]} -eq 0 ]]; then
+    usage
 fi
 
-if [[ ! -f "$ANSWER_FILE" ]]; then
+if [[ -n $ANSWER_FILE && ! -f $ANSWER_FILE ]]; then
     echo "$ANSWER_FILE does not exist." >&2
     exit 1
 fi
 
-for tool in mkfs.fat mcopy; do
+tools=(mkfs.fat mcopy)
+(( ${#KEY_FILES[@]} )) && tools+=(ssh-keygen)
+for tool in "${tools[@]}"; do
     if ! command -v "$tool" >/dev/null; then
-        echo "$tool is missing (pacman -S dosfstools mtools)." >&2
+        echo "$tool is missing (pacman -S dosfstools mtools openssh)." >&2
         exit 1
     fi
 done
 
-# The label is what the installer looks for, and FAT allows eleven
+# Every key is checked here, where whoever makes the drive can still fix it,
+# rather than in the live system, which can only say afterwards that ssh will
+# not let anybody in. A private key is refused outright: the .pub beside it
+# was meant, and a private key on a stick is a key given away.
+KEYS="$(mktemp)"
+trap 'rm -f "$KEYS"' EXIT
+for key_file in "${KEY_FILES[@]}"; do
+    if [[ ! -f $key_file ]]; then
+        echo "$key_file does not exist." >&2
+        exit 1
+    fi
+    if grep -qE 'PRIVATE KEY|^PuTTY-User-Key-File-|^Private-Lines:' "$key_file"; then
+        echo "$key_file is a private key. Give the public key, ${key_file%.pub}.pub or the like." >&2
+        exit 1
+    fi
+    found=0
+    number=0
+    while IFS= read -r line || [[ -n $line ]]; do
+        number=$((number + 1))
+        line="${line%$'\r'}"
+        line="${line#$'\xef\xbb\xbf'}"   # a byte order mark, left by some editors
+        [[ -z ${line//[[:space:]]/} || $line == \#* ]] && continue
+        if ! ssh-keygen -l -f <(printf '%s\n' "$line") >/dev/null 2>&1; then
+            echo "Line $number of $key_file is not an OpenSSH public key." >&2
+            exit 1
+        fi
+        grep -qxF -- "$line" "$KEYS" || printf '%s\n' "$line" >> "$KEYS"
+        found=1
+    done < "$key_file"
+    if (( ! found )); then
+        echo "$key_file holds no public key." >&2
+        exit 1
+    fi
+done
+
+# The label is what the live system looks for, and FAT allows eleven
 # characters -- DITANA_AUTO is exactly eleven.
 rm -f "$IMAGE"
 truncate -s 1M "$IMAGE"
 mkfs.fat -n DITANA_AUTO "$IMAGE" >/dev/null
 
+carries=()
 # Always as autoinstall.kdl: the installer looks for that name on the volume,
 # whatever the file was called on the way in.
-mcopy -i "$IMAGE" "$ANSWER_FILE" ::autoinstall.kdl
+if [[ -n $ANSWER_FILE ]]; then
+    mcopy -i "$IMAGE" "$ANSWER_FILE" ::autoinstall.kdl
+    carries+=("$(basename "$ANSWER_FILE") as autoinstall.kdl")
+fi
+if [[ -s $KEYS ]]; then
+    mcopy -i "$IMAGE" "$KEYS" ::authorized_keys
+    carries+=("$(grep -c . "$KEYS") ssh key(s) as authorized_keys")
+fi
 
-echo "$IMAGE carries $(basename "$ANSWER_FILE") as autoinstall.kdl, labelled DITANA_AUTO."
+printf '%s carries %s, labelled DITANA_AUTO.\n' "$IMAGE" "$(IFS=';'; echo "${carries[*]}" | sed 's/;/ and /')"

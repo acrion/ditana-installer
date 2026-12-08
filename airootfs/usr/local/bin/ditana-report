@@ -1,0 +1,275 @@
+#!/usr/bin/env bash
+
+# Copyright (c) 2026 acrion innovations GmbH
+# Authors: Stefan Zipproth, s.zipproth@acrion.ch
+#
+# This file is part of Ditana Installer, see
+# https://github.com/acrion/ditana-installer and https://ditana.org/installer.
+#
+# Ditana Installer is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# Ditana Installer is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with Ditana Installer. If not, see <https://www.gnu.org/licenses/>.
+
+# Write the state of this live system to the diagnosis medium, so that a
+# machine nobody is watching can be understood afterwards on another computer:
+# its addresses and ssh host keys, its disks, its management controller, what
+# failed, and the installer's logs when an installation has ended.
+#
+#   ditana-report [--stage NAME] [--message TEXT] [--attach FILE]... [--print]
+#
+# The medium is a partition labelled DITANA_DIAG (/root/diagnosis-medium.sh). When
+# there is none, the boot stick gets one appended -- but only while a config
+# drive is attached, that is, when somebody prepared this machine to run
+# without a console. An interactive user's stick is not changed behind their
+# back. Every report is also kept in /run/ditana/reports, which ssh reaches.
+#
+# Called by ditana-config-drive at boot and once the network is up, by the
+# installer when an installation stops or finishes, and by hand at any time.
+# Nothing it collects is a secret: of the config drive only the fingerprints
+# of its keys are shown, never the answer file, which carries a password hash.
+
+set -uo pipefail
+
+DIAGNOSIS_MEDIUM="${DIAGNOSIS_MEDIUM:-/root/diagnosis-medium.sh}"
+# shellcheck source=../../../root/diagnosis-medium.sh
+source "$DIAGNOSIS_MEDIUM"
+
+CONFIG_LABEL="${CONFIG_LABEL:-DITANA_AUTO}"
+CONFIG_DEVICE="${CONFIG_DEVICE:-/dev/disk/by-label/$CONFIG_LABEL}"
+STATE_DIR="${STATE_DIR:-/run/ditana}"
+SYS_DMI="${SYS_DMI:-/sys/class/dmi/id}"
+
+usage() {
+    sed -n 's/^#   //p' "$0" >&2
+    exit 2
+}
+
+stage=manual message="" print=0
+attachments=()
+parse_args() {
+    while (( $# )); do
+        case "$1" in
+            --stage)   stage="${2:?}"; shift 2 ;;
+            --message) message="${2-}"; shift; (( $# )) && shift ;;
+            --attach)  attachments+=("${2:?}"); shift 2 ;;
+            --print)   print=1; shift ;;
+            -h|--help) usage ;;
+            *)         echo "ditana-report: unknown argument $1" >&2; usage ;;
+        esac
+    done
+    stage="${stage//[^A-Za-z0-9._-]/_}"
+}
+
+# The folder of this machine on the medium. The live system calls every
+# machine ditanaiso and makes up a machine id at each boot, so the firmware's
+# names for the hardware keep the reports of one machine together, across
+# boots and across sticks.
+machine_folder() {
+    local vendor product serial name mac
+    vendor="$(cat "$SYS_DMI/sys_vendor" 2>/dev/null)"
+    product="$(cat "$SYS_DMI/product_name" 2>/dev/null)"
+    serial="$(cat "$SYS_DMI/product_serial" 2>/dev/null)"
+    name="$vendor $product $serial"
+    if [[ -z ${serial//[[:space:]]/} || $serial == *"O.E.M."* || $serial == *"Default string"* ]]; then
+        # A tunnel has an empty address and the loopback a zero one; the
+        # lowest of the rest is the same at every boot.
+        mac="$(cat /sys/class/net/*/address 2>/dev/null | grep -vE '^(00:00:00:00:00:00)?$' | sort | head -1)"
+        name="$vendor $product ${mac//:/}"
+    fi
+    name="$(tr -cs 'A-Za-z0-9._-' '_' <<<"$name" | sed 's/^_*//;s/_*$//')"
+    echo "live-${name:-unknown}"
+}
+
+# One section of the report: its title, then what the command prints, both
+# streams, bounded in time and in length so that one hanging or chatty tool
+# cannot keep the rest from being written.
+section() {
+    local title="$1"; shift
+    printf '\n== %s\n' "$title"
+    if declare -F "$1" >/dev/null; then
+        # timeout cannot run a shell function; the functions bound each of
+        # their own commands instead (t).
+        "$@" 2>&1 | head -n 300
+    elif command -v "$1" >/dev/null 2>&1; then
+        timeout 60 "$@" 2>&1 | head -n 300
+    else
+        printf '(%s is not available)\n' "$1"
+    fi
+}
+
+t() {
+    timeout 30 "$@"
+}
+
+dmi() {
+    local f
+    for f in sys_vendor product_name product_serial board_vendor board_name bios_vendor bios_version bios_date; do
+        printf '%-15s %s\n' "$f:" "$(cat "$SYS_DMI/$f" 2>/dev/null)"
+    done
+}
+
+ssh_state() {
+    local f
+    printf 'sshd: %s\n' "$(systemctl is-active sshd 2>/dev/null)"
+    for f in /etc/ssh/ssh_host_*_key.pub; do
+        [[ -e $f ]] && t ssh-keygen -l -f "$f"
+    done
+    # Counted by ssh-keygen, which also takes keys with options in front.
+    printf 'root accepts %s key(s)\n' "$(t ssh-keygen -l -f /root/.ssh/authorized_keys 2>/dev/null | grep -c .)"
+}
+
+disk_health() {
+    local disk
+    for disk in $(lsblk -dnpo NAME,TYPE | awk '$2 == "disk" { print $1 }'); do
+        local health
+        health="$(t smartctl -H "$disk" 2>&1 | grep -iE 'overall-health|SMART Health Status|Unavailable|not supported' | head -1)"
+        printf '%s: %s\n' "$disk" "${health:-(no SMART answer)}"
+    done
+}
+
+# The management controller of a server (iRMC, iDRAC, iLO, ...), read from
+# inside the machine. That needs no password, and it is often the only way to
+# learn how the controller's own network was set up by whoever had the machine
+# before: its address, DHCP, a VLAN tag. Its sensors and event log say why the
+# fans run as they do.
+bmc() {
+    local ch
+    if ! compgen -G '/sys/firmware/dmi/entries/38-*' >/dev/null; then
+        echo "the firmware describes no IPMI controller"
+        return
+    fi
+    command -v ipmitool >/dev/null || { echo "ipmitool is not installed"; return; }
+    t modprobe -q ipmi_si 2>/dev/null
+    t modprobe -q ipmi_devintf 2>/dev/null
+    for _ in {1..15}; do
+        [[ -e /dev/ipmi0 ]] && break
+        sleep 1
+    done
+    [[ -e /dev/ipmi0 ]] || { echo "the controller did not appear as /dev/ipmi0"; return; }
+    # A controller that does not answer this would let every query below run
+    # into its timeout, one after the other.
+    t ipmitool mc info || { echo "the controller does not answer"; return; }
+    for ch in {1..11}; do
+        # Not `| grep -q`: under pipefail, grep leaving early can fail the
+        # pipeline by the SIGPIPE it gives the writer, and a LAN channel would
+        # be skipped at random.
+        if [[ $(t ipmitool channel info "$ch" 2>/dev/null) == *'802.3 LAN'* ]]; then
+            printf '\n-- LAN channel %s\n' "$ch"
+            t ipmitool lan print "$ch"
+        fi
+    done
+    printf '\n-- fans\n';         t ipmitool sdr type Fan
+    printf '\n-- temperatures\n'; t ipmitool sdr type Temperature
+    printf '\n-- event log, last 40\n'; t ipmitool sel elist last 40
+}
+
+# The installer's log: the first of these that exists, as the installer
+# writes the first of them it can. After pacstrap the log continues in the new
+# system, and the copy left in /root/folders ends where pacstrap began.
+INSTALLER_LOG_CANDIDATES="${INSTALLER_LOG_CANDIDATES:-/mnt/var/log/install_ditana.log:/root/folders/var/log/install_ditana.log:/tmp/install_ditana.log}"
+installer_logs() {
+    local f
+    local -a candidates
+    IFS=: read -r -a candidates <<<"$INSTALLER_LOG_CANDIDATES"
+    for f in "${candidates[@]}"; do
+        if [[ -s $f ]]; then
+            printf '%s\n' "$f"
+            return
+        fi
+    done
+}
+
+# Anything shaped like a crypt hash (\$6\$..., \$y\$...) is taken out of what
+# goes onto the medium. An answer file carries one, and a message or a log
+# may quote it; nobody reading a report needs it.
+scrub() {
+    sed -E 's/\$[0-9a-z]{1,2}\$[^[:space:]"'"'"'\\]+/<a password hash>/g'
+}
+
+collect() {
+    printf 'Ditana live system report\n'
+    printf 'stage:      %s\n' "$stage"
+    printf 'time (UTC): %s\n' "$(date -u '+%F %T')"
+    printf 'uptime:     %s\n' "$(uptime -p 2>/dev/null)"
+    printf 'kernel:     %s\n' "$(uname -r)"
+    printf 'firmware:   %s\n' "$([[ -d /sys/firmware/efi ]] && echo UEFI || echo BIOS)"
+    [[ -f /root/ditana-version.sh ]] && printf 'medium:     %s\n' "$(tr '\n' ' ' < /root/ditana-version.sh)"
+    [[ -n $message ]] && printf '\nmessage:\n%s\n' "$message"
+    if [[ -f $STATE_DIR/config-drive.log ]]; then
+        printf '\n== config drive\n'
+        cat "$STATE_DIR/config-drive.log"
+    fi
+    section "machine" dmi
+    section "network links" ip -br link
+    section "network addresses" ip -br addr
+    section "routes" ip route
+    section "IPv6 routes" ip -6 route
+    section "networkd" networkctl --no-pager list
+    section "ssh" ssh_state
+    section "disks" lsblk -o NAME,TYPE,SIZE,TRAN,MODEL,SERIAL,FSTYPE,LABEL,MOUNTPOINTS
+    section "md arrays" cat /proc/mdstat
+    section "disk health" disk_health
+    section "management controller" bmc
+    section "failed units" systemctl --failed --no-pager
+    section "errors in the journal of this boot" journalctl -b -p err --no-pager -n 150
+    local -a logs
+    mapfile -t logs < <(installer_logs)
+    if (( ${#attachments[@]} + ${#logs[@]} )); then
+        printf '\n== attached\n'
+        printf '%s\n' "${attachments[@]}" "${logs[@]}"
+    fi
+}
+
+main() {
+    local stamp report mnt dir was_mounted=0 extend="" f
+    local -a logs
+    parse_args "$@"
+    stamp="$(date -u +%Y%m%d-%H%M%S)"
+    mkdir -p "$STATE_DIR/reports"
+
+    report="$STATE_DIR/reports/$stamp-$stage.txt"
+    collect 2>&1 | scrub > "$report"
+    (( print )) && cat "$report"
+
+    # Only the medium is shared: two reports at once (the one of the boot and
+    # the one of an installation that has just stopped) must not mount and
+    # unmount it under each other. Collecting is done by then, so the wait is
+    # short; whoever does not get the lock keeps its report in RAM and says so.
+    exec 9> "$STATE_DIR/report.lock"
+    if ! flock -w "${REPORT_LOCK_WAIT:-60}" 9; then
+        echo "another report is being written to the medium; this one is in $report"
+        return 1
+    fi
+
+    [[ -e $CONFIG_DEVICE ]] && extend=extend
+    mountpoint -q "$DIAG_MOUNT" && was_mounted=1
+    if ! mnt="$(mount_diagnosis_medium "$extend")"; then
+        echo "no $DIAG_LABEL medium${extend:+ and none could be added to the boot stick}; the report is in $report"
+        return 1
+    fi
+    dir="$mnt/$(machine_folder)"
+    mkdir -p "$dir"
+    cp "$report" "$dir/$stamp-$stage.txt"
+    cp "$report" "$dir/latest.txt"
+    mapfile -t logs < <(installer_logs)
+    for f in "${attachments[@]}" "${logs[@]}"; do
+        [[ -f $f ]] && scrub < "$f" > "$dir/$stamp-$(basename "$f")"
+    done
+    sync
+    (( was_mounted )) || umount "$mnt" 2>/dev/null
+    echo "report written to $DIAG_LABEL: ${dir#"$mnt"/}/$stamp-$stage.txt"
+}
+
+# Sourced by its test, which calls the functions one by one.
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+    main "$@"
+fi

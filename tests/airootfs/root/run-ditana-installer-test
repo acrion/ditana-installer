@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+
+# Copyright (c) 2026 acrion innovations GmbH
+# Authors: Stefan Zipproth, s.zipproth@acrion.ch
+#
+# This file is part of Ditana Installer, see
+# https://github.com/acrion/ditana-installer and https://ditana.org/installer.
+#
+# Ditana Installer is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# Ditana Installer is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with Ditana Installer. If not, see <https://www.gnu.org/licenses/>.
+
+# Tests for answer_file_present in run-ditana-installer.sh, which decides
+# whether the rescue prompt is shown on a machine that already carries Ditana.
+# The block is cut from the script between its markers and run with a stand-in
+# for mount that copies a directory into the mount point.
+#
+# Why it exists: an answer file means an installation is wanted, and a nightly
+# loop reinstalling over yesterday's system must not be held by a prompt. A
+# config drive may now carry nothing but ssh keys -- for a machine without a
+# console -- and such a drive must not count as an answer file, or the rescue
+# prompt would vanish for everybody who only wanted to get in.
+
+set -uo pipefail
+
+HERE="$(cd "$(dirname "$0")" && pwd)"
+WRAPPER="$HERE/../../../airootfs/root/run-ditana-installer.sh"
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
+
+BLOCK="$(sed -n '/^# --- BEGIN answer-file-present/,/^# --- END answer-file-present/p' "$WRAPPER")"
+[[ -n $BLOCK ]] || { echo "FAIL: the answer-file-present markers are gone from run-ditana-installer.sh"; exit 1; }
+
+pass=0; fail=0
+ok() { printf '  ok   %s\n' "$1"; pass=$((pass+1)); }
+no() { printf '  FAIL %s\n' "$1"; fail=$((fail+1)); }
+
+# $1: what /proc/cmdline holds; $2: the files on the config drive (empty: no
+# drive; "unmountable": a drive that cannot be mounted); $3: 1 when
+# /root/autoinstall.kdl exists.
+present() {
+    local drive_spec="$2"
+    rm -rf "${WORK:?}/drive" "$WORK/device" "$WORK/root.kdl"
+    printf '%s\n' "$1" > "$WORK/cmdline"
+    if [[ -n $2 ]]; then
+        : > "$WORK/device"
+        mkdir -p "$WORK/drive"
+        [[ $2 == unmountable ]] || for f in $2; do : > "$WORK/drive/$f"; done
+    fi
+    (( $3 )) && : > "$WORK/root.kdl"
+    (
+        export CMDLINE_FILE="$WORK/cmdline" CONFIG_DEVICE="$WORK/device" ROOT_ANSWER_FILE="$WORK/root.kdl"
+        export TMPDIR="$WORK/tmp"; mkdir -p "$TMPDIR"
+        mount()  { [[ $drive_spec == unmountable ]] && return 32; cp -R "$WORK/drive/." "${*: -1}/"; }
+        umount() { rm -rf "${1:?}"/*; }
+        eval "$BLOCK"
+        answer_file_present
+    )
+}
+plain="BOOT_IMAGE=/ditana/boot/x86_64/vmlinuz-linux-lts archisobasedir=ditana"
+
+present "$plain" "" 0 && no "nothing at all is no answer file" || ok "nothing at all is no answer file"
+present "$plain ditana.autoinstall=http://example/a.kdl" "" 0 && ok "one named on the kernel command line counts" || no "one named on the kernel command line counts"
+present "$plain" "autoinstall.kdl" 0 && ok "a config drive carrying autoinstall.kdl counts" || no "a config drive carrying autoinstall.kdl counts"
+present "$plain" "autoinstall.kdl authorized_keys" 0 && ok "with keys beside it too" || no "with keys beside it too"
+present "$plain" "authorized_keys" 0 && no "a config drive with nothing but ssh keys does not: the rescue prompt stays" || ok "a config drive with nothing but ssh keys does not: the rescue prompt stays"
+present "$plain" "unmountable" 0 && no "a drive that cannot be mounted does not" || ok "a drive that cannot be mounted does not"
+present "$plain" "authorized_keys" 1 && ok "/root/autoinstall.kdl counts, put there over ssh" || no "/root/autoinstall.kdl counts, put there over ssh"
+leftover="$(find "$WORK/tmp" -mindepth 1 2>/dev/null | head -1)"
+[[ -z $leftover ]] && ok "no mount point is left behind" || no "no mount point is left behind: $leftover"
+
+echo
+echo "--- $pass passed, $fail failed"
+(( fail == 0 ))

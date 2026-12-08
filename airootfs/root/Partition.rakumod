@@ -181,6 +181,86 @@ sub create-zfs-pool(Str $partition) {
     );
 }
 
+#| Free the install disk of whatever the live system has built on top of it,
+#| so that wiping and partitioning it can succeed.
+#|
+#| A disk that comes out of a NAS or out of another server carries md RAID
+#| superblocks, and the live system assembles such arrays by itself as soon as
+#| it sees them -- incomplete ones too, which then sit inactive and hold their
+#| members all the same. LVM on top of an array (Synology's SHR is exactly
+#| that) is activated in turn. A partition held that way cannot be wiped, and
+#| the kernel cannot re-read the partition table of its disk: partitioning
+#| fails with "Device or resource busy". The ZFS pools of an earlier
+#| installation are a case of their own (cleanup-existing-zfs).
+#|
+#| The holders are read from sysfs and released from the top down: whatever
+#| holds a holder goes first, then the holder itself. A device-mapper target
+#| (LVM, dm-crypt, multipath) is removed, an md array stopped, and the md
+#| superblocks on the install disk are cleared at once, before udev can
+#| assemble the array again from the next event on its members. A member on
+#| another disk is not touched. Some holders can only go after others (an
+#| IMSM or DDF container after its volumes), so the pass is repeated; what is
+#| still held after that stops the installation by name, because wiping a
+#| disk that something else still writes to is not a risk worth taking.
+#|
+#| $sys is the sysfs tree of block devices; release-holders.t hands in a tree
+#| of its own.
+sub release-disk-holders(Str $install-disk, IO::Path :$sys = '/sys/class/block'.IO) is export {
+    my @devices = $install-disk, |partitions-of($install-disk, $sys);
+    for ^3 {
+        last unless @devices.map({ |holders-of($_, $sys) });
+        release-holders-of($_, $sys, @devices) for @devices;
+    }
+    my @still = @devices.map({ |holders-of($_, $sys) }).unique;
+    die "The install disk /dev/$install-disk is still held by "
+      ~ @still.map({ "/dev/$_" }).join(', ')
+      ~ ", and the installer could not release it. Stop or remove it by hand, then start the installation again."
+        if @still;
+}
+
+sub partitions-of(Str $disk, IO::Path $sys) {
+    my $dir = $sys.child($disk);
+    $dir.d ?? $dir.dir.grep({ .d && .child('partition').e }).map(*.basename).sort.List !! ();
+}
+
+sub holders-of(Str $dev, IO::Path $sys) {
+    my $dir = $sys.child($dev).child('holders');
+    $dir.d ?? $dir.dir.map(*.basename).sort.List !! ();
+}
+
+sub release-holders-of(Str $dev, IO::Path $sys, @install-devices) {
+    for holders-of($dev, $sys) -> $holder {
+        release-holders-of($holder, $sys, @install-devices);
+        release-device($holder, $sys, @install-devices);
+    }
+}
+
+sub release-device(Str $dev, IO::Path $sys, @install-devices) {
+    my $node = "/dev/$dev";
+    if '/proc/swaps'.IO.e && '/proc/swaps'.IO.lines.first(*.starts-with("$node ")) {
+        run-and-echo-allow-fail('swapoff', $node);
+    }
+    if run-and-echo-allow-fail('findmnt', '-rno', 'TARGET', '-S', $node).trim {
+        run-and-echo-allow-fail('umount', '-A', $node);
+    }
+    if $dev.starts-with('md') {
+        my $slaves = $sys.child($dev).child('slaves');
+        my @members = ($slaves.d ?? $slaves.dir.map(*.basename) !! ()).grep(* ∈ @install-devices);
+        Logging.echo("Stopping md array $node, which holds part of the install disk");
+        run-and-echo-allow-fail('mdadm', '--stop', $node);
+        for @members -> $member {
+            run-and-echo-allow-fail('mdadm', '--zero-superblock', "/dev/$member");
+        }
+    } elsif $dev.starts-with('dm-') {
+        my $name-file = $sys.child($dev).child('dm').child('name');
+        my $name = $name-file.e ?? $name-file.slurp.trim !! $dev;
+        Logging.echo("Removing device-mapper target $name ($node), which holds part of the install disk");
+        run-and-echo-allow-fail('dmsetup', 'remove', '--retry', $name);
+    } else {
+        Logging.echo("$node holds part of the install disk, and the installer does not know how to release it");
+    }
+}
+
 sub cleanup-existing-zfs(Str $install-disk) {
     # ZFS labels survive repartitioning and the live ISO may auto-import a pool
     # found on the disk, which then holds device handles on its partitions and
@@ -547,6 +627,7 @@ sub partition-drive() is export {
     # destroy stale GPT/filesystem signatures. Skipping this conditionally
     # caused intermittent "Device or resource busy" failures when fdisk tried
     # to re-read the partition table on disks that still had an imported pool.
+    release-disk-holders($install-disk);
     cleanup-existing-zfs($install-disk);
     wipe-disk($install-disk);
 

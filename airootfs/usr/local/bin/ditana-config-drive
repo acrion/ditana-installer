@@ -1,0 +1,183 @@
+#!/usr/bin/env bash
+
+# Copyright (c) 2026 acrion innovations GmbH
+# Authors: Stefan Zipproth, s.zipproth@acrion.ch
+#
+# This file is part of Ditana Installer, see
+# https://github.com/acrion/ditana-installer and https://ditana.org/installer.
+#
+# Ditana Installer is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# Ditana Installer is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with Ditana Installer. If not, see <https://www.gnu.org/licenses/>.
+
+# Apply a config drive -- a filesystem labelled DITANA_AUTO -- to the live
+# system, for a machine that has nobody at its console.
+#
+# - An authorized_keys file on it lets root of the live system in by ssh with
+#   those keys. Without it, ssh into the live system needs a root password,
+#   and setting one needs a console: the one thing a headless machine lacks.
+# - The same keys are kept in /run/ditana/authorized_keys, from where the
+#   installer gives them to the user it creates.
+# - Then the state of the machine is written to the diagnosis medium
+#   (ditana-report), once right away and once the network is up or has failed
+#   to come up -- by ditana-state-report.service, which runs this script with
+#   --report-cycle. A machine that cannot be reached can then be understood
+#   from the stick, read on another computer.
+#
+# Started by udev whenever a filesystem with that label appears
+# (90-ditana-config-drive.rules), so a drive plugged in after boot counts too.
+# The answer file beside the keys is none of this script's business: the
+# installer reads it itself.
+
+set -uo pipefail
+
+CONFIG_LABEL="${CONFIG_LABEL:-DITANA_AUTO}"
+CONFIG_DEVICE="${CONFIG_DEVICE:-/dev/disk/by-label/$CONFIG_LABEL}"
+CONFIG_MOUNT="${CONFIG_MOUNT:-/run/ditana-config-drive}"
+STATE_DIR="${STATE_DIR:-/run/ditana}"
+ROOT_HOME="${ROOT_HOME:-/root}"
+NETWORK_WAIT="${NETWORK_WAIT:-180}"
+REPORT="${REPORT:-/usr/local/bin/ditana-report}"
+
+# To stderr, which the journal keeps as well: stdout of valid_public_keys is
+# the list of keys, and a message there would become a line of it.
+log() {
+    printf '%s\n' "$*" >&2
+    mkdir -p "$STATE_DIR"
+    printf '%s %s\n' "$(date -u +%FT%TZ)" "$*" >> "$STATE_DIR/config-drive.log"
+}
+
+# Every line of $1 that is an OpenSSH public key, on stdout, and nothing else.
+# Returns 2 without printing anything when the file holds a private key, in
+# OpenSSH's, PEM's or PuTTY's format: the public key beside it was meant, and a
+# private key on a stick is a key given away. A line that is not a key is
+# named by its number only -- whatever it holds stays out of the log, which
+# every report copies.
+valid_public_keys() {
+    local file="$1" line number=0
+    if grep -qE 'PRIVATE KEY|^PuTTY-User-Key-File-|^Private-Lines:' "$file"; then
+        return 2
+    fi
+    while IFS= read -r line || [[ -n $line ]]; do
+        number=$((number + 1))
+        line="${line%$'\r'}"
+        line="${line#$'\xef\xbb\xbf'}"   # a byte order mark, left by some editors
+        [[ -z ${line//[[:space:]]/} || $line == \#* ]] && continue
+        if ssh-keygen -l -f <(printf '%s\n' "$line") >/dev/null 2>&1; then
+            printf '%s\n' "$line"
+        else
+            log "ignored line $number of authorized_keys: it is not an OpenSSH public key"
+        fi
+    done < "$file"
+}
+
+# Append the lines of $1 to the authorized_keys file $2 that it does not hold
+# yet, creating it and its directory with the modes sshd insists on.
+merge_keys() {
+    local keys="$1" target="$2" line
+    install -d -m 700 "$(dirname "$target")"
+    [[ -e $target ]] || install -m 600 /dev/null "$target"
+    while IFS= read -r line; do
+        grep -qxF -- "$line" "$target" || printf '%s\n' "$line" >> "$target"
+    done < "$keys"
+    chmod 600 "$target"
+}
+
+install_keys() {
+    local drive="$1" keys status count
+    if [[ ! -f $drive/authorized_keys ]]; then
+        log "the config drive carries no authorized_keys: ssh into the live system needs a root password"
+        return 0
+    fi
+    keys="$(valid_public_keys "$drive/authorized_keys")"
+    status=$?
+    if (( status == 2 )); then
+        log "REFUSED: authorized_keys on the config drive holds a private key; no key was installed"
+        return 1
+    fi
+    if [[ -z $keys ]]; then
+        log "authorized_keys on the config drive holds no public key; no key was installed"
+        return 1
+    fi
+    install -d -m 755 "$STATE_DIR"
+    install -m 600 /dev/null "$STATE_DIR/authorized_keys"
+    printf '%s\n' "$keys" > "$STATE_DIR/authorized_keys"
+    merge_keys "$STATE_DIR/authorized_keys" "$ROOT_HOME/.ssh/authorized_keys"
+    count="$(grep -c . "$STATE_DIR/authorized_keys")"
+    log "root of the live system accepts $count key(s) by ssh:"
+    ssh-keygen -l -f "$STATE_DIR/authorized_keys" 2>/dev/null | sed 's/^/    /' | while IFS= read -r line; do log "$line"; done
+}
+
+# An address that is not the loopback's and not link-local, within
+# $NETWORK_WAIT seconds. Looked for once before any waiting, so that a limit of
+# 0 means "only if it is there now" rather than "never".
+wait_for_network() {
+    local waited=0
+    while :; do
+        [[ -n $(ip -o addr show scope global 2>/dev/null) ]] && return 0
+        (( waited >= NETWORK_WAIT )) && return 1
+        sleep 5
+        waited=$((waited + 5))
+    done
+}
+
+main() {
+    mkdir -p "$STATE_DIR"
+    if [[ ! -e $CONFIG_DEVICE ]]; then
+        log "no filesystem labelled $CONFIG_LABEL"
+        return 0
+    fi
+    mkdir -p "$CONFIG_MOUNT"
+    if mount -o ro "$CONFIG_DEVICE" "$CONFIG_MOUNT"; then
+        install_keys "$CONFIG_MOUNT"
+        if [[ -f $CONFIG_MOUNT/autoinstall.kdl ]]; then
+            log "the config drive carries an answer file (an installer started after this point runs unattended)"
+        else
+            log "the config drive carries no answer file: the installer waits for somebody"
+        fi
+        umount "$CONFIG_MOUNT"
+    else
+        log "the config drive $CONFIG_DEVICE could not be mounted"
+    fi
+
+    # The reports take minutes (they wait for the network). Run by systemd,
+    # they go to a unit of their own, so that this one has ended by then and a
+    # drive plugged in again -- with a key put right, say -- is applied again.
+    if [[ -n ${INVOCATION_ID:-} ]] && command -v systemctl >/dev/null; then
+        systemctl --no-block start ditana-state-report.service
+    else
+        report_cycle
+    fi
+    # The keys are what this unit is for; whether a report found a medium is
+    # in the report's own output, and must not make the unit look failed.
+    return 0
+}
+
+# A report at once, and one once the network is up or has not come up within
+# $NETWORK_WAIT seconds.
+report_cycle() {
+    "$REPORT" --stage config-drive
+    if wait_for_network; then
+        "$REPORT" --stage network
+    else
+        log "no address after ${NETWORK_WAIT}s"
+        "$REPORT" --stage no-network
+    fi
+    return 0
+}
+
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+    case "${1:-}" in
+        --report-cycle) report_cycle ;;
+        *)              main "$@" ;;
+    esac
+fi

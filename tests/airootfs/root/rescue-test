@@ -31,6 +31,10 @@ set -uo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 RESCUE="$HERE/../../../airootfs/root/rescue.sh"
+# Finding and appending the medium lives in a library that rescue.sh sources
+# and ditana-report shares; the block below sources it from the working tree.
+MEDIUM_LIB="$HERE/../../../airootfs/root/diagnosis-medium.sh"
+[[ -f $MEDIUM_LIB ]] || { echo "FAIL: $MEDIUM_LIB is missing"; exit 1; }
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
@@ -163,6 +167,8 @@ drive() {
         umount()     { sys umount "$@"; }
         zpool()      { sys zpool "$@"; }
         sync()       { :; }
+        # shellcheck disable=SC2034 # read by the block eval'd below
+        DIAGNOSIS_MEDIUM="$MEDIUM_LIB"
         eval "$BLOCK"
         DIAG_MOUNT="$WORK/diagnosis"
         BOOT_CMDLINE="$WORK/cmdline"

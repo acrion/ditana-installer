@@ -1,0 +1,5 @@
+# A config drive -- a filesystem labelled DITANA_AUTO -- is applied to the live
+# system whenever it appears, at boot or plugged in later: its ssh keys let
+# root in, and the machine's state is written to the diagnosis medium. See
+# /usr/local/bin/ditana-config-drive.
+ACTION=="add", SUBSYSTEM=="block", ENV{ID_FS_LABEL}=="DITANA_AUTO", TAG+="systemd", ENV{SYSTEMD_WANTS}+="ditana-config-drive.service"

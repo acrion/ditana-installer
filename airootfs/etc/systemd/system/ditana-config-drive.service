@@ -1,0 +1,10 @@
+[Unit]
+Description=Apply the Ditana config drive: ssh keys for root of the live system
+Documentation=https://ditana.org/installer
+# Started by 90-ditana-config-drive.rules when the drive appears. It is done
+# in a moment; the reports that follow run in ditana-state-report.service.
+After=sshd.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/ditana-config-drive

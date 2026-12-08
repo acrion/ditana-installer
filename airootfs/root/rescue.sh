@@ -144,84 +144,33 @@ fi
 # nothing was found, the repair was declined, or it failed and left the system
 # mounted for work by hand.
 DIAGNOSE_BOOT="${DIAGNOSE_BOOT:-${BASH_SOURCE[0]%/*}/diagnose-boot.sh}"
+# All four are read by diagnosis-medium.sh.
+# shellcheck disable=SC2034
 DIAG_LABEL=DITANA_DIAG
+# shellcheck disable=SC2034
 DIAG_MOUNT=/run/ditana-diagnosis
+# shellcheck disable=SC2034
 DIAG_PARTITION_MB=512
+# shellcheck disable=SC2034
 BOOT_CMDLINE=/proc/cmdline
 
-# The disk from which this medium was booted, provided it is a USB disk capable
-# of being written to. A DVD, an image file contained within another medium
-# (Ventoy, for example), and any entity that is not a whole disk do not meet
-# the criteria.
-#
-# archiso unmounts the medium after transferring the system into RAM, an
-# action performed whenever sufficient RAM is available. The medium is
-# subsequently located using the UUID that archiso was told to look for.
-boot_medium_disk() {
-    local source disk uuid
-    source="$(findmnt -no SOURCE /run/archiso/bootmnt 2>/dev/null)"
-    if [[ -z $source ]]; then
-        uuid="$(tr ' ' '\n' < "$BOOT_CMDLINE" | sed -n 's/^archisosearchuuid=//p')"
-        [[ -n $uuid ]] && source="$(blkid -U "$uuid" 2>/dev/null)"
-    fi
-    [[ -n $source ]] || return 1
-    if [[ "$(lsblk -dnro TYPE "$source")" == part ]]; then
-        disk="/dev/$(lsblk -dnro PKNAME "$source")"
-    else
-        disk="$source"
-    fi
-    [[ "$(lsblk -dnro TYPE "$disk")" == disk && "$(lsblk -dnro TRAN "$disk")" == usb \
-       && "$(lsblk -dnro RO "$disk")" == 0 ]] || return 1
-    echo "$disk"
-}
-
-# A stick created using dd holds the image's two partitions and nothing beyond
-# them, regardless of the stick's total size. A third partition within that
-# free space takes the reports. It is formatted as FAT, enabling any computer
-# to read it, while the image's native partitions and its boot code remain
-# untouched. A stick with any alternative layout is preserved exactly as it
-# is.
-add_diagnosis_partition() {
-    local disk dump end total start size part
-    disk="$(boot_medium_disk)" || return 1
-    dump="$(sfdisk -d "$disk" 2>/dev/null)" || return 1
-    [[ $dump == *"label: dos"* && $dump == *"sector-size: 512"* ]] || return 1
-    (( $(grep -c ' : start=' <<<"$dump") == 2 )) || return 1
-    end="$(sed -n 's/.*start= *\([0-9]*\), size= *\([0-9]*\).*/\1 \2/p' <<<"$dump" \
-           | awk '{ e = $1 + $2; if (e > m) m = e } END { print m + 0 }')"
-    total="$(blockdev --getsz "$disk")" || return 1
-    # The image concludes slightly after its last partition: xorriso fills the
-    # gap with padding and places the image's GPT backup in that space. A
-    # distance of one MiB ensures separation from both.
-    start=$(( (end + 2048 + 2047) / 2048 * 2048 ))
-    size=$(( DIAG_PARTITION_MB * 2048 ))
-    (( start + size <= total )) || size=$(( total - start ))
-    (( size >= 64 * 2048 )) || return 1
-    # The disk is currently in use, so the kernel is unable to read its
-    # partition table once more. partx adds just the new partition instead.
-    printf 'start=%s, size=%s, type=c\n' "$start" "$size" \
-        | sfdisk --append --no-reread --no-tell-kernel --wipe never "$disk" >/dev/null 2>&1 || return 1
-    partx --add --nr 3 "$disk" 2>/dev/null || return 1
-    udevadm settle 2>/dev/null
-    part="${disk}3"
-    wipefs -aq "$part" >/dev/null 2>&1 && mkfs.vfat -n "$DIAG_LABEL" "$part" >/dev/null 2>&1 || return 1
-    echo "$part"
-}
+# Finding, appending and mounting the medium is shared with ditana-report,
+# which keeps the state of a machine nobody watches in the same place.
+# Beside this script in /root, so that a quick rebuild of /root carries it.
+DIAGNOSIS_MEDIUM="${DIAGNOSIS_MEDIUM:-${BASH_SOURCE[0]%/*}/diagnosis-medium.sh}"
+# shellcheck source=diagnosis-medium.sh
+source "$DIAGNOSIS_MEDIUM"
 
 # The directory designated for this machine's reports on the medium, or
-# failure if there is no place for it. A partition labelled DITANA_DIAG is
-# used wherever it is present, so a second stick prepared in this manner
-# serves equally well.
+# failure if there is no place for it. Rescue mode was asked for a diagnosis,
+# so a stick written with dd gets the partition appended if it has none.
 diagnosis_dir() {
-    local dev host id
-    dev="$(blkid -L "$DIAG_LABEL" 2>/dev/null)" || dev=""
-    [[ -n $dev ]] || dev="$(add_diagnosis_partition)" || return 1
-    mkdir -p "$DIAG_MOUNT"
-    mountpoint -q "$DIAG_MOUNT" || mount "$dev" "$DIAG_MOUNT" 2>/dev/null || return 1
+    local mnt host id
+    mnt="$(mount_diagnosis_medium extend)" || return 1
     host="$(cat /mnt/etc/hostname 2>/dev/null)"
     id="$(head -c 8 /mnt/etc/machine-id 2>/dev/null)"
-    mkdir -p "$DIAG_MOUNT/${host:-ditana}-${id:-unknown}" || return 1
-    echo "$DIAG_MOUNT/${host:-ditana}-${id:-unknown}"
+    mkdir -p "$mnt/${host:-ditana}-${id:-unknown}" || return 1
+    echo "$mnt/${host:-ditana}-${id:-unknown}"
 }
 
 # The lines belonging to one section of the diagnosis ("Problems",

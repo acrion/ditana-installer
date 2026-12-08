@@ -1,0 +1,178 @@
+#!/usr/bin/env bash
+
+# Copyright (c) 2026 acrion innovations GmbH
+# Authors: Stefan Zipproth, s.zipproth@acrion.ch
+#
+# This file is part of Ditana Installer, see
+# https://github.com/acrion/ditana-installer and https://ditana.org/installer.
+#
+# Ditana Installer is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# Ditana Installer is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with Ditana Installer. If not, see <https://www.gnu.org/licenses/>.
+
+# Tests for ditana-report, which keeps the state of a live system on the
+# diagnosis medium. The script is sourced; the medium is a scratch directory
+# handed out by a stand-in for mount_diagnosis_medium, the firmware's names
+# come from a scratch DMI directory, and what the report collects is a
+# stand-in too -- except in the last case, which runs the real collection on
+# the machine that runs the test, to see that each section comes out.
+#
+# Why it exists: a machine without a monitor that does not answer by ssh is
+# otherwise a machine nobody can learn anything from. The stick is the channel
+# that outlives it: pulled and read on another computer, it says what the
+# machine saw.
+
+# shellcheck disable=SC2034 # OUT, CALLS, FOLDER, name and body are read by the checks, through eval
+set -uo pipefail
+
+HERE="$(cd "$(dirname "$0")" && pwd)"
+SCRIPT="$HERE/../../../../../airootfs/usr/local/bin/ditana-report"
+LIB="$HERE/../../../../../airootfs/root/diagnosis-medium.sh"
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
+
+pass=0; fail=0
+ok() { printf '  ok   %s\n' "$1"; pass=$((pass+1)); }
+no() { printf '  FAIL %s\n' "$1"; fail=$((fail+1)); }
+check() { if eval "$2"; then ok "$1"; else no "$1"; fi }
+
+mkdir -p "$WORK/dmi"
+printf 'FUJITSU\n' > "$WORK/dmi/sys_vendor"
+printf 'PRIMERGY TX1330 M3\n' > "$WORK/dmi/product_name"
+printf 'YMDL007368\n' > "$WORK/dmi/product_serial"
+mkdir -p "$WORK/mnt-log" "$WORK/folders-log"
+printf 'the whole log\nuntil the end, with "$6$saltsalt$hashhashhash" quoted\n' > "$WORK/mnt-log/install_ditana.log"
+echo "the log up to pacstrap" > "$WORK/folders-log/install_ditana.log"
+echo "something else to keep" > "$WORK/extra.txt"
+
+# MEDIUM=1: a DITANA_DIAG medium can be mounted; MOUNTED=1: it already is
+# (rescue mode holds it); DRIVE=1: a config drive is attached.
+run_report() {
+    rm -rf "${WORK:?}/diag"
+    (( ${KEEP_RUN:-0} )) || rm -rf "${WORK:?}/run"
+    : > "$WORK/calls"
+    if (( ${DRIVE:-0} )); then : > "$WORK/drive"; else rm -f "$WORK/drive"; fi
+    OUT="$(
+        export DIAGNOSIS_MEDIUM="$LIB" STATE_DIR="$WORK/run" SYS_DMI="$WORK/dmi"
+        export CONFIG_DEVICE="$WORK/drive" DIAG_MOUNT="$WORK/diag"
+        # After pacstrap both exist: the log in the new system, and the copy
+        # left behind in /root/folders, which ends where pacstrap began.
+        export INSTALLER_LOG_CANDIDATES="$WORK/mnt-log/install_ditana.log:$WORK/folders-log/install_ditana.log"
+        export REPORT_LOCK_WAIT=1
+        # shellcheck source=../../../../../airootfs/usr/local/bin/ditana-report
+        source "$SCRIPT"
+        mount_diagnosis_medium() {
+            echo "mount_diagnosis_medium ${1:-}" >> "$WORK/calls"
+            (( ${MEDIUM:-0} )) || return 1
+            mkdir -p "$DIAG_MOUNT"; echo "$DIAG_MOUNT"
+        }
+        mountpoint()     { (( ${MOUNTED:-0} )); }
+        umount()         { echo "umount $*" >> "$WORK/calls"; }
+        sync()           { :; }
+        collect()        { echo "REPORT BODY stage=$stage${message:+ message=$message}"; }
+        main "$@"
+        echo "[exit $?]"
+    )"
+    CALLS="$(cat "$WORK/calls")"
+    FOLDER="$WORK/diag/live-FUJITSU_PRIMERGY_TX1330_M3_YMDL007368"
+}
+
+echo "== a headless machine: config drive attached =="
+DRIVE=1 MEDIUM=1 run_report --stage network --attach "$WORK/extra.txt"
+check "the boot stick may be extended for it" '[[ $CALLS == *"mount_diagnosis_medium extend"* ]]'
+check "the report lies in a folder named for the machine" '[[ -f $(echo "$FOLDER"/*-network.txt) ]]'
+check "with what was collected" '[[ $(cat "$FOLDER"/*-network.txt) == "REPORT BODY stage=network" ]]'
+check "and as latest.txt, the file to open first" '[[ $(cat "$FOLDER/latest.txt") == "REPORT BODY stage=network" ]]'
+check "the installer's log is kept beside it" '[[ -f $(echo "$FOLDER"/*-install_ditana.log) ]]'
+check "the whole of it, not the copy that ends at pacstrap" '[[ $(cat "$FOLDER"/*-install_ditana.log) == *"until the end"* ]]'
+check "with the password hash it quoted taken out" '[[ $(cat "$FOLDER"/*-install_ditana.log) == *"<a password hash>"* && $(cat "$FOLDER"/*-install_ditana.log) != *hashhashhash* ]]'
+check "and so is what was attached" '[[ -f $(echo "$FOLDER"/*-extra.txt) ]]'
+check "the medium is unmounted, so the stick can be pulled at any time" '[[ $CALLS == *"umount $WORK/diag"* ]]'
+check "it says where the report went" '[[ $OUT == *"report written to DITANA_DIAG: live-FUJITSU_PRIMERGY_TX1330_M3_YMDL007368/"* ]]'
+check "a copy stays in /run/ditana/reports for ssh" '[[ -f $(echo "$WORK"/run/reports/*-network.txt) ]]'
+
+echo
+echo "== an interactive run: no config drive =="
+DRIVE=0 MEDIUM=1 run_report --stage installed
+check "only a medium that is already there is used: the stick is not changed behind the user's back" \
+      '[[ $CALLS == "mount_diagnosis_medium " || $CALLS == $'"'"'mount_diagnosis_medium \n'"'"'* ]]'
+
+echo
+echo "== no medium anywhere =="
+DRIVE=1 MEDIUM=0 run_report --stage install-failed --message "it broke"
+check "the run says so and fails" '[[ $OUT == *"no DITANA_DIAG medium"* && $OUT == *"[exit 1]"* ]]'
+check "and the report is still kept in /run/ditana/reports" '[[ -f $(echo "$WORK"/run/reports/*-install-failed.txt) ]]'
+
+
+echo
+echo "== a message that quotes a password hash =="
+DRIVE=1 MEDIUM=1 run_report --stage install-failed --message 'KDL error near user "$6$secretsecret$x"'
+check "reaches the medium without it" \
+      '[[ $(cat "$FOLDER"/*-install-failed.txt) == *"<a password hash>"* && $(cat "$FOLDER"/*-install-failed.txt) != *secretsecret* ]]'
+
+echo
+echo "== --message as the last argument, without its text =="
+out="$(timeout 20 bash -c 'source "$1"; parse_args --stage x --message; echo "parsed: $stage"' _ "$SCRIPT" 2>&1)"
+[[ $out == *"parsed: x"* ]] && ok "is taken as an empty message rather than looping forever" || no "is taken as an empty message rather than looping forever"
+
+echo
+echo "== another report holds the medium =="
+mkdir -p "$WORK/run"
+( exec 8> "$WORK/run/report.lock"; flock 8; sleep 5 ) &
+holder=$!
+sleep 1
+DRIVE=1 MEDIUM=1 KEEP_RUN=1 run_report --stage network
+wait "$holder"
+check "this one keeps its report in RAM and says so" '[[ $OUT == *"another report is being written"* && $OUT == *"[exit 1]"* ]]'
+check "without touching the medium" '[[ $CALLS != *mount_diagnosis_medium* ]]'
+
+echo
+echo "== the medium is held by the rescue system =="
+DRIVE=1 MEDIUM=1 MOUNTED=1 run_report --stage manual
+check "it is left mounted for the rescue system" '[[ $CALLS != *umount* ]]'
+
+echo
+echo "== a stage name with odd characters =="
+DRIVE=1 MEDIUM=1 run_report --stage "a b/c"
+check "becomes a file name" '[[ -f $(echo "$FOLDER"/*-a_b_c.txt) ]]'
+
+echo
+echo "== a machine whose firmware has no serial number =="
+printf 'Default string\n' > "$WORK/dmi/product_serial"
+name="$(
+    export DIAGNOSIS_MEDIUM="$LIB" SYS_DMI="$WORK/dmi"
+    # shellcheck source=../../../../../airootfs/usr/local/bin/ditana-report
+    source "$SCRIPT"
+    machine_folder
+)"
+check "is told apart by a MAC address instead of the placeholder" '[[ $name == live-FUJITSU_PRIMERGY_TX1330_M3_* && $name != *Default* ]]'
+printf 'YMDL007368\n' > "$WORK/dmi/product_serial"
+
+echo
+echo "== the real collection, on this machine =="
+body="$(
+    export DIAGNOSIS_MEDIUM="$LIB" STATE_DIR="$WORK/run" SYS_DMI="$WORK/dmi"
+    # shellcheck source=../../../../../airootfs/usr/local/bin/ditana-report
+    source "$SCRIPT"
+    stage=selftest message="a message"
+    # shellcheck disable=SC2154 # attachments comes from the sourced script
+    timeout 240 bash -c "$(declare -f collect section t dmi ssh_state disk_health bmc installer_logs); $(declare -p stage message attachments STATE_DIR SYS_DMI); collect" 2>&1
+)"
+for title in "network addresses" "routes" "ssh" "disks" "md arrays" "disk health" "management controller" "failed units"; do
+    check "has the section \"$title\"" '[[ $body == *"== $title"* ]]'
+done
+check "carries the message" '[[ $body == *"a message"* ]]'
+check "names the machine by its firmware" '[[ $body == *"YMDL007368"* ]]'
+
+echo
+echo "--- $pass passed, $fail failed"
+(( fail == 0 ))

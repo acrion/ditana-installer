@@ -1,0 +1,12 @@
+[Unit]
+Description=Write the state of the live system to the diagnosis medium, at once and once the network is up
+Documentation=https://ditana.org/installer
+# Started by ditana-config-drive.service once it has applied the config drive's
+# keys. It waits for the network itself, with a limit, so that a machine
+# without one still gets its report written.
+After=sshd.service
+
+[Service]
+Type=exec
+ExecStart=/usr/local/bin/ditana-config-drive --report-cycle
+TimeoutStartSec=infinity

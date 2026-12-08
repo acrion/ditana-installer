@@ -51,6 +51,7 @@ use Timezone;
 use Uefi;
 use Welcome;
 use Autoinstall;
+use HeadlessAccess;
 
 my $log-on-screen = False;
 
@@ -60,6 +61,9 @@ sub switch-on-logging {
 }
 
 sub reboot {
+    # The last moment the live system can tell the diagnosis medium how the
+    # installation ended; a headless machine shows nothing else of it.
+    save-report('installed');
     run-and-echo('systemctl', 'reboot');
 }
 
@@ -425,6 +429,9 @@ CATCH {
         # Before debug-info(), which writes to the screen nobody is watching
         # when the run is unattended.
         announce-unattended-abort($_);
+        # The serial line carries the reason while the machine runs; the
+        # diagnosis medium keeps it, with the logs, for after it is off.
+        save-report('install-failed', .Str);
         debug-info();
         # Rethrown, so that a failure keeps its exit status and its backtrace.
         .rethrow;

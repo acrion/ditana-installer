@@ -1,0 +1,181 @@
+#!/usr/bin/env bash
+
+# Copyright (c) 2026 acrion innovations GmbH
+# Authors: Stefan Zipproth, s.zipproth@acrion.ch
+#
+# This file is part of Ditana Installer, see
+# https://github.com/acrion/ditana-installer and https://ditana.org/installer.
+#
+# Ditana Installer is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# Ditana Installer is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with Ditana Installer. If not, see <https://www.gnu.org/licenses/>.
+
+# Tests for ditana-config-drive, which applies a config drive to the live
+# system. The script is sourced and run against a scratch directory: the
+# drive's files stand in a directory that the mount stand-in copies to the
+# mount point, root's home and /run/ditana are scratch directories, and the
+# report is a stand-in that records the stages it was asked for.
+#
+# Why it exists: a machine with no monitor cannot be given a root password,
+# and without one the live system's sshd lets nobody in. The key on the config
+# drive is the way in -- so a key that is not taken must say why, because on
+# such a machine nobody sees the console.
+
+set -uo pipefail
+
+HERE="$(cd "$(dirname "$0")" && pwd)"
+SCRIPT="$HERE/../../../../../airootfs/usr/local/bin/ditana-config-drive"
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
+
+command -v ssh-keygen >/dev/null || { echo "SKIP: ssh-keygen is missing"; exit 0; }
+
+pass=0; fail=0
+ok() { printf '  ok   %s\n' "$1"; pass=$((pass+1)); }
+no() { printf '  FAIL %s\n' "$1"; fail=$((fail+1)); }
+check() { if eval "$2"; then ok "$1"; else no "$1"; fi }
+
+ssh-keygen -q -t ed25519 -N '' -C first@example -f "$WORK/first"
+ssh-keygen -q -t ed25519 -N '' -C second@example -f "$WORK/second"
+FIRST="$(cat "$WORK/first.pub")"
+SECOND="$(cat "$WORK/second.pub")"
+
+# $1: what the drive holds, set up by the caller in $WORK/drive; NET=1 when the
+# network comes up.
+run_drive() {
+    rm -rf "${WORK:?}/run" "${WORK:?}/root" "${WORK:?}/mnt"
+    mkdir -p "$WORK/root"
+    : > "$WORK/stages"
+    (
+        export STATE_DIR="$WORK/run" ROOT_HOME="$WORK/root" CONFIG_MOUNT="$WORK/mnt"
+        export CONFIG_DEVICE="$WORK/device" NETWORK_WAIT=0 REPORT="$WORK/report"
+        # Run by hand, not by systemd: the reports then run inline. UNIT=1
+        # stands for systemd, with a stand-in for systemctl.
+        if (( ${UNIT:-0} )); then export INVOCATION_ID=test; else unset INVOCATION_ID; fi
+        # shellcheck source=../../../../../airootfs/usr/local/bin/ditana-config-drive
+        source "$SCRIPT"
+        mount()  { cp -R "$WORK/drive/." "${*: -1}/"; }
+        umount() { rm -rf "${1:?}"/*; }
+        ip()     { (( ${NET:-0} )) && echo "2: eth0 inet 192.0.2.10/24 scope global eth0"; }
+        sleep()  { :; }
+        systemctl() { echo "systemctl $*" >> "$WORK/stages"; }
+        main
+        echo "[main returned $?]"
+    ) > "$WORK/out" 2>&1
+    # shellcheck disable=SC2034 # STAGES and LOG are read by the checks, through eval
+    STAGES="$(cat "$WORK/stages")"
+    # shellcheck disable=SC2034
+    LOG="$(cat "$WORK/run/config-drive.log" 2>/dev/null)"
+}
+printf '#!/usr/bin/env bash\necho "$2" >> "%s"\n' "$WORK/stages" > "$WORK/report"
+chmod +x "$WORK/report"
+: > "$WORK/device"
+
+echo "== a drive with a key and an answer file =="
+rm -rf "$WORK/drive"; mkdir -p "$WORK/drive"
+printf '%s\n' "$FIRST" > "$WORK/drive/authorized_keys"
+echo 'settings { }' > "$WORK/drive/autoinstall.kdl"
+NET=1 run_drive
+check "root of the live system accepts the key" '[[ $(cat "$WORK/root/.ssh/authorized_keys") == "$FIRST" ]]'
+check "readable by root only, as sshd demands" '[[ $(stat -c %a "$WORK/root/.ssh/authorized_keys") == 600 && $(stat -c %a "$WORK/root/.ssh") == 700 ]]'
+check "the installer finds the same key in /run/ditana" '[[ $(cat "$WORK/run/authorized_keys") == "$FIRST" ]]'
+check "the log names the key by its fingerprint" '[[ $LOG == *"accepts 1 key"* && $LOG == *first@example* ]]'
+check "and says that the installer runs unattended" '[[ $LOG == *"carries an answer file"* ]]'
+check "a report is written at once and once the network is up" '[[ $STAGES == $'"'"'config-drive\nnetwork'"'"' ]]'
+
+echo
+echo "== a drive with a key and no network =="
+NET=0 run_drive
+check "the report says the network did not come up" '[[ $STAGES == $'"'"'config-drive\nno-network'"'"' ]]'
+check "and the log how long it waited" '[[ $LOG == *"no address after 0s"* ]]'
+
+echo
+echo "== a drive with the private key by mistake =="
+rm -rf "$WORK/drive"; mkdir -p "$WORK/drive"
+cp "$WORK/first" "$WORK/drive/authorized_keys"
+NET=1 run_drive
+check "no key is installed" '[[ ! -e $WORK/root/.ssh/authorized_keys && ! -e $WORK/run/authorized_keys ]]'
+check "and the log says why, for the report to carry" '[[ $LOG == *"REFUSED"*"private key"* ]]'
+check "the reports are written all the same" '[[ $STAGES == *network* ]]'
+
+echo
+echo "== a drive with a line that is no key, CRLF line ends and a comment =="
+rm -rf "$WORK/drive"; mkdir -p "$WORK/drive"
+printf '# keys of the admins\r\n%s\r\nnot a key at all\r\n%s\r\n' "$FIRST" "$SECOND" > "$WORK/drive/authorized_keys"
+NET=1 run_drive
+check "both real keys are taken, without their carriage returns" '[[ $(cat "$WORK/root/.ssh/authorized_keys") == "$FIRST"$'"'"'\n'"'"'"$SECOND" ]]'
+check "the line that is no key is named in the log, by its number only" '[[ $LOG == *"ignored line 3 of authorized_keys"* && $LOG != *"not a key at all"* ]]'
+
+echo
+echo "== a drive written by an editor that puts a byte order mark first =="
+rm -rf "$WORK/drive"; mkdir -p "$WORK/drive"
+printf '\xef\xbb\xbf%s\n' "$FIRST" > "$WORK/drive/authorized_keys"
+NET=1 run_drive
+check "the first key is taken all the same" '[[ $(cat "$WORK/root/.ssh/authorized_keys" 2>/dev/null) == "$FIRST" ]]'
+
+echo
+echo "== a PuTTY private key =="
+rm -rf "$WORK/drive"; mkdir -p "$WORK/drive"
+printf 'PuTTY-User-Key-File-3: ssh-ed25519\nEncryption: none\nPublic-Lines: 2\nAAAAC3NzaC1lZDI1NTE5\nAAAAIPUBLICPART\nPrivate-Lines: 1\nAAAAIFNFQ1JFVFNFRURCWVRFU19PRl9USEVfS0VZ\n' > "$WORK/drive/authorized_keys"
+NET=1 run_drive
+check "is refused like any private key" '[[ $LOG == *"REFUSED"* && ! -e $WORK/root/.ssh/authorized_keys ]]'
+check "and none of it reaches the log, which every report copies" '[[ $LOG != *AAAAIFNFQ1JF* ]]'
+
+echo
+echo "== run by systemd =="
+rm -rf "$WORK/drive"; mkdir -p "$WORK/drive"
+printf '%s\n' "$FIRST" > "$WORK/drive/authorized_keys"
+UNIT=1 NET=1 run_drive
+check "the keys are applied in the unit itself" '[[ $(cat "$WORK/root/.ssh/authorized_keys") == "$FIRST" ]]'
+check "and the reports are handed to a unit of their own, so that a drive plugged in again is applied again" \
+      '[[ $STAGES == "systemctl --no-block start ditana-state-report.service" ]]'
+
+echo
+echo "== no diagnosis medium =="
+printf '#!/usr/bin/env bash\necho "$2" >> "%s"\nexit 1\n' "$WORK/stages" > "$WORK/report"
+NET=1 run_drive
+check "the unit still ends well: the keys are what it is for" '[[ $(cat "$WORK/out") == *"[main returned 0]"* ]]'
+printf '#!/usr/bin/env bash\necho "$2" >> "%s"\n' "$WORK/stages" > "$WORK/report"
+
+echo
+echo "== a key root already has =="
+rm -rf "$WORK/drive"; mkdir -p "$WORK/drive"
+printf '%s\n%s\n' "$FIRST" "$SECOND" > "$WORK/drive/authorized_keys"
+(
+    export STATE_DIR="$WORK/run" ROOT_HOME="$WORK/root2"
+    mkdir -p "$WORK/root2/.ssh"
+    printf '%s\n' "$SECOND" > "$WORK/root2/.ssh/authorized_keys"
+    # shellcheck source=../../../../../airootfs/usr/local/bin/ditana-config-drive
+    source "$SCRIPT"
+    install_keys "$WORK/drive" 2>/dev/null
+    install_keys "$WORK/drive" 2>/dev/null
+)
+check "is kept, and nothing is doubled however often the drive appears" '[[ $(cat "$WORK/root2/.ssh/authorized_keys") == "$SECOND"$'"'"'\n'"'"'"$FIRST" ]]'
+
+echo
+echo "== no key on the drive, only an answer file =="
+rm -rf "$WORK/drive"; mkdir -p "$WORK/drive"
+echo 'settings { }' > "$WORK/drive/autoinstall.kdl"
+NET=1 run_drive
+check "root gets no authorized_keys" '[[ ! -e $WORK/root/.ssh/authorized_keys ]]'
+check "and the log says ssh then needs a root password" '[[ $LOG == *"needs a root password"* ]]'
+
+echo
+echo "== no drive at all =="
+rm -f "$WORK/device"
+NET=1 run_drive
+check "nothing is reported" '[[ -z $STAGES ]]'
+check "and the log says there is no drive" '[[ $LOG == *"no filesystem labelled"* ]]'
+
+echo
+echo "--- $pass passed, $fail failed"
+(( fail == 0 ))

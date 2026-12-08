@@ -73,6 +73,22 @@ throws-like { apply(q:to/KDL/, 'stray-block') }, Exception, message => /'post-in
     KDL
     'a block that is not settings is named and rejected';
 
+# A syntax error is reported by the converter with the whole file quoted in
+# its message, and that message travels into the log, onto the serial line and
+# into the report on the diagnosis medium. The password hash must not travel
+# with it; what is wrong has to.
+throws-like { apply(q:to/KDL/, 'syntax-error') }, Exception,
+    settings {
+        user-name "operator"
+        broken = = =
+    }
+    passwords {
+        user "$6$saltsalt$hashhashhashhashhash"
+    }
+    KDL
+    message => { .contains('not valid KDL') && !.contains('hashhashhash') && !.contains('$6$') },
+    'a file that is not KDL is named, and the password hash in it is not repeated';
+
 # --- which steps can be skipped --------------------------------------------
 
 my %steps = Settings.instance.installation-steps;

@@ -38,12 +38,34 @@ apply_vt_palette  # (A) Before the rescue-mode dialog further down.
 # a nightly test loop reinstalling over yesterday's run produces. An answer
 # file means somebody wants an installation, not a rescue system, so this
 # repeats just enough of Autoinstall's search to know one is there.
+# --- BEGIN answer-file-present ------------------------------------------------
+# Lifted by tests/airootfs/root/run-ditana-installer-test, which cuts between
+# BEGIN and END.
+#
+# A config drive (DITANA_AUTO) counts only when it carries autoinstall.kdl. One
+# with nothing but ssh keys on it means that somebody wants to get in, not
+# that an installation is wanted, so the rescue prompt stays where it was.
+CMDLINE_FILE="${CMDLINE_FILE:-/proc/cmdline}"
+CONFIG_DEVICE="${CONFIG_DEVICE:-/dev/disk/by-label/DITANA_AUTO}"
+ROOT_ANSWER_FILE="${ROOT_ANSWER_FILE:-/root/autoinstall.kdl}"
+config_drive_has_answer_file() {
+    local mnt found=1
+    [[ -e $CONFIG_DEVICE ]] || return 1
+    mnt="$(mktemp -d)" || return 1
+    if mount -o ro "$CONFIG_DEVICE" "$mnt" 2>/dev/null; then
+        [[ -f $mnt/autoinstall.kdl ]] && found=0
+        umount "$mnt"
+    fi
+    rmdir "$mnt" 2>/dev/null
+    return $found
+}
 answer_file_present() {
-    grep -q 'ditana\.autoinstall=' /proc/cmdline 2>/dev/null && return 0
-    [[ -e /dev/disk/by-label/DITANA_AUTO ]] && return 0
-    [[ -f /root/autoinstall.kdl ]] && return 0
+    grep -q 'ditana\.autoinstall=' "$CMDLINE_FILE" 2>/dev/null && return 0
+    config_drive_has_answer_file && return 0
+    [[ -f $ROOT_ANSWER_FILE ]] && return 0
     return 1
 }
+# --- END answer-file-present --------------------------------------------------
 
 if [[ "$(whoami)" == "root" ]] && [[ ! -f /tmp/ditana-set-font.sh ]] \
    && ! answer_file_present && blkid -L "ditana-root"; then

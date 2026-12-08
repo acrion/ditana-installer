@@ -19,6 +19,7 @@
 
 use v6.d;
 use Autoinstall;
+use HeadlessAccess;
 use Logging;
 use RunAndLog;
 use Settings;
@@ -327,6 +328,11 @@ sub generate-chroot-settings-file() is export {
 sub chroot-installation() is export {
     shell "arch-chroot /mnt /root/chroot-install.sh";
     die "During chroot install steps, an error occurred." unless '/mnt/var/log/chroot_installation_finished'.IO.e;
+
+    # The chroot steps have created the user and, with install-openssh, its
+    # empty ~/.ssh/authorized_keys: the config drive's keys go in now.
+    my $s = Settings.instance;
+    install-user-ssh-keys(user => $s.get('user-name'), openssh => so $s.get('install-openssh'));
 }
 
 sub generate-aur-package-installation-script() is export {

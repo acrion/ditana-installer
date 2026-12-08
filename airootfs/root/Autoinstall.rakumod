@@ -78,6 +78,20 @@ use Tristate;
 #|
 #| The text is a parameter so that this can be tested with a line that is not
 #| the one this build host happens to have booted with.
+#| What the converter says about a file it cannot parse, without the file.
+#|
+#| Its panic message carries the whole input, twice, and an answer file
+#| carries the account's password hash. The message goes into the log, onto
+#| the serial line and into the report on the diagnosis medium, none of which
+#| may hold the hash; what is wrong and where stays, and that is all anybody
+#| reading them needs. Anything shaped like a crypt hash is replaced as well,
+#| in case a later converter quotes the input in another way.
+sub without-answer-file-text(Str $errors --> Str) is export {
+    $errors
+        .subst(/ 'input: "' [ <-["\\]> | '\\' . ]* '"' /, 'input: <the answer file>', :g)
+        .subst(/ '$' <[0..9a..z]> ** 1..2 '$' <-[\s"'\\]>+ /, '<a password hash>', :g)
+}
+
 sub cmdline-value(Str $key, Str $cmdline = cmdline-text() --> Str) is export {
     my $entry = $cmdline.words.first(*.starts-with("$key="));
     return Nil unless $entry;
@@ -211,11 +225,19 @@ class Autoinstall {
         Logging.log("Autoinstall: using {self.source || $path}");
 
         my $converter = $*PROGRAM.parent.child('json-kdl-converter').resolve.absolute;
-        my $conversion = run($converter, 'kdl2json', $path, :out, :err);
+        # stderr into a file rather than a second pipe: reading the pipes one
+        # after the other deadlocks once the converter's panic message (which
+        # quotes the input twice, and a backtrace where RUST_BACKTRACE is set)
+        # fills the stderr pipe while stdout is still being read.
+        my $err-file = $*TMPDIR.child("ditana-kdl2json-{$*PID}.err");
+        my $err-handle = $err-file.open(:w);
+        my $conversion = run($converter, 'kdl2json', $path, :out, :err($err-handle));
         my $json = $conversion.out.slurp(:close);
-        my $errors = $conversion.err.slurp(:close);
+        $err-handle.close;
+        my $errors = $err-file.slurp;
+        $err-file.unlink;
         if $conversion.exitcode != 0 {
-            die "Autoinstall: $path is not valid KDL\n$errors";
+            die "Autoinstall: $path is not valid KDL\n{without-answer-file-text($errors)}";
         }
         my $data = from-json($json);
 

@@ -24,4 +24,16 @@ chmod +x bind-mount/root/chroot-install.sh
 chmod +x bind-mount/root/sign-ditana.sh
 chmod +x .raku/bin/s6
 export PATH="$HOME/.raku/bin:$PATH"
-bash ./run-ditana-installer.sh
+
+# A login by ssh gets a shell. The installer belongs to the console, where tty1
+# logs in by itself, and run-ditana-installer.sh ends whatever installer runs
+# before it starts one -- an ssh login that started it would end the one on
+# the console, in the middle of an unattended installation if one runs. Since
+# the config drive can let root in by key, that login is an ordinary event.
+if [[ -n ${SSH_CONNECTION:-} ]]; then
+    print "The installer runs on the console. Watch it or answer it: tmux attach -t ditana"
+    print "Install unattended instead: put an answer file at /root/autoinstall.kdl, then"
+    print "run: systemctl restart getty@tty1"
+else
+    bash ./run-ditana-installer.sh
+fi

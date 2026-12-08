@@ -1,0 +1,114 @@
+#!/usr/bin/env bash
+
+# Copyright (c) 2026 acrion innovations GmbH
+# Authors: Stefan Zipproth, s.zipproth@acrion.ch
+#
+# This file is part of Ditana Installer, see
+# https://github.com/acrion/ditana-installer and https://ditana.org/installer.
+#
+# Ditana Installer is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# Ditana Installer is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with Ditana Installer. If not, see <https://www.gnu.org/licenses/>.
+
+# Tests for make-config-drive. It writes real images, without root, and they
+# are read back with mtools the way the live system will see them: by their
+# label and the names of the files on them.
+#
+# Why the keys are checked here: a config drive with a key that is not one, or
+# with a private key, only shows its fault on a machine that has no console --
+# ssh simply refuses, and nobody sees why. Checked when the drive is made, the
+# fault is named where it can still be fixed.
+
+# shellcheck disable=SC2034 # out and status are read by the checks, through eval
+set -uo pipefail
+
+HERE="$(cd "$(dirname "$0")" && pwd)"
+TOOL="$HERE/../make-config-drive"
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
+cd "$WORK" || exit 1
+
+for t in mkfs.fat mcopy mtype mlabel ssh-keygen; do
+    command -v "$t" >/dev/null || { echo "SKIP: $t is missing"; exit 0; }
+done
+
+pass=0; fail=0
+ok() { printf '  ok   %s\n' "$1"; pass=$((pass+1)); }
+no() { printf '  FAIL %s\n' "$1"; fail=$((fail+1)); }
+check() { if eval "$2"; then ok "$1"; else no "$1"; fi }
+
+ssh-keygen -q -t ed25519 -N '' -C first@example -f first
+ssh-keygen -q -t ed25519 -N '' -C second@example -f second
+printf 'settings {\n    user-name "operator"\n}\n' > answers.kdl
+on_image() { mtype -i "$1" "::$2" 2>/dev/null; }
+label_of() { mlabel -i "$1" -s :: 2>/dev/null; }
+
+echo "== an answer file, as before =="
+out="$(bash "$TOOL" answers.kdl drive.img 2>&1)"; status=$?
+check "it succeeds" "(( status == 0 ))"
+check "the image is labelled DITANA_AUTO" '[[ $(label_of drive.img) == *DITANA_AUTO* ]]'
+check "the answer file is on it as autoinstall.kdl" '[[ $(on_image drive.img autoinstall.kdl) == *operator* ]]'
+check "and no authorized_keys" '[[ -z $(on_image drive.img authorized_keys) ]]'
+check "it says what it carries" '[[ $out == *"answers.kdl as autoinstall.kdl"* ]]'
+
+echo
+echo "== a key and nothing else =="
+out="$(bash "$TOOL" --ssh-key first.pub --output keys.img 2>&1)"; status=$?
+check "it succeeds without an answer file" "(( status == 0 ))"
+check "the key is on it as authorized_keys" '[[ $(on_image keys.img authorized_keys) == "$(cat first.pub)" ]]'
+check "and no answer file: the installer then waits for somebody" '[[ -z $(on_image keys.img autoinstall.kdl) ]]'
+check "it says so" '[[ $out == *"1 ssh key(s) as authorized_keys"* ]]'
+
+echo
+echo "== an answer file and two keys, one of them twice =="
+cat first.pub second.pub > both.pub
+out="$(bash "$TOOL" --ssh-key both.pub --ssh-key=first.pub answers.kdl full.img 2>&1)"; status=$?
+check "it succeeds" "(( status == 0 ))"
+check "both keys are on it, each once" '[[ $(on_image full.img authorized_keys | grep -c .) == 2 ]]'
+check "and the answer file" '[[ $(on_image full.img autoinstall.kdl) == *operator* ]]'
+
+echo
+echo "== a private key =="
+rm -f private.img
+out="$(bash "$TOOL" --ssh-key first --output private.img 2>&1)"; status=$?
+check "is refused" "(( status != 0 ))"
+check "with the reason" '[[ $out == *"is a private key"* ]]'
+check "and no image is written" '[[ ! -e private.img ]]'
+
+echo
+echo "== a file that is no key =="
+echo "this is not a key" > nokey.pub
+out="$(bash "$TOOL" --ssh-key nokey.pub --output nokey.img 2>&1)"; status=$?
+check "is refused" "(( status != 0 ))"
+check "naming the line by its number, not by what it holds" '[[ $out == *"Line 1 of nokey.pub is not an OpenSSH public key"* && $out != *"this is not a key"* ]]'
+printf 'PuTTY-User-Key-File-3: ssh-ed25519\nEncryption: none\nPrivate-Lines: 1\nAAAAIFNFQ1JFVA\n' > putty.ppk
+out="$(bash "$TOOL" --ssh-key putty.ppk --output putty.img 2>&1)"; status=$?
+check "a PuTTY private key is refused as a private key" '(( status != 0 )) && [[ $out == *"is a private key"* ]]'
+printf '\xef\xbb\xbf%s\n' "$(cat first.pub)" > bom.pub
+out="$(bash "$TOOL" --ssh-key bom.pub --output bom.img 2>&1)"; status=$?
+check "a key behind a byte order mark is taken, without the mark" '(( status == 0 )) && [[ $(on_image bom.img authorized_keys) == "$(cat first.pub)" ]]'
+printf '# only a comment\n\n' > empty.pub
+out="$(bash "$TOOL" --ssh-key empty.pub --output empty.img 2>&1)"; status=$?
+check "a file with no key in it is refused too" '(( status != 0 )) && [[ $out == *"holds no public key"* ]]'
+out="$(bash "$TOOL" --ssh-key missing.pub --output missing.img 2>&1)"; status=$?
+check "and one that does not exist" '(( status != 0 )) && [[ $out == *"does not exist"* ]]'
+
+echo
+echo "== what cannot be meant =="
+out="$(bash "$TOOL" 2>&1)"; status=$?
+check "neither an answer file nor a key: usage" '(( status != 0 )) && [[ $out == *usage* ]]'
+out="$(bash "$TOOL" --ssh-key first.pub --output a.img answers.kdl b.img 2>&1)"; status=$?
+check "an image named twice is refused" '(( status != 0 )) && [[ $out == *"named twice"* ]]'
+
+echo
+echo "--- $pass passed, $fail failed"
+(( fail == 0 ))
