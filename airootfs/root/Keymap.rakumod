@@ -22,6 +22,7 @@ use Autoinstall;
 use JSON::Fast;
 use Dialogs;
 use Settings;
+use TargetFiles;
 use Timezone;
 use Logging;
 
@@ -324,21 +325,19 @@ sub set-keymap-and-delay-rate($silent-exit-code) returns Int is export {
     0
 }
 
-sub copy-console-keyboard-configuration() is export {
-    my $source = '/etc/vconsole.conf'; # created by set-keymap-and-delay-rate()
-    my $destination = '/mnt/etc/vconsole.conf';
+sub copy-console-keyboard-configuration(IO::Path :$live = '/'.IO, IO::Path :$target = '/mnt'.IO) is export {
+    my $source = $live.add('etc/vconsole.conf'); # created by set-keymap-and-delay-rate()
+    my $destination = $target.add('etc/vconsole.conf');
 
-    die unless $source.IO.e;
-    $destination.IO.parent.mkdir();
-    $source.IO.copy($destination); # note that we extend this file in configure-terminal-font()
+    die unless $source.e;
+    copy-target-file($source, $destination); # note that we extend this file in configure-terminal-font()
 
-    my $map-source = '/etc/vconsole-ditana.map';
-    my $map-dest   = '/mnt/etc/vconsole-ditana.map';
+    my $map-source = $live.add('etc/vconsole-ditana.map');
+    my $map-dest   = $target.add('etc/vconsole-ditana.map');
 
-    if $map-source.IO.e {
+    if $map-source.e {
         Logging.log("copy-console-keyboard-configuration: copying custom map $map-source to $map-dest");
-        $map-dest.IO.parent.mkdir();
-        $map-source.IO.copy($map-dest);
+        copy-target-file($map-source, $map-dest);
         # Note: embedding this map into the initramfs (via FILES= in
         # mkinitcpio.conf) happens later in install-and-configure-bootloader.sh.
         # We cannot use a drop-in in /etc/mkinitcpio.conf.d/ because Arch's
@@ -347,13 +346,12 @@ sub copy-console-keyboard-configuration() is export {
     }
 }
 
-sub copy-xorg-keyboard-configuration() is export {
-    my $source = '/etc/X11/xorg.conf.d/00-keyboard.conf'; # created by set-keymap-and-delay-rate()
-    my $destination = '/mnt/etc/X11/xorg.conf.d/00-keyboard.conf';
+sub copy-xorg-keyboard-configuration(IO::Path :$live = '/'.IO, IO::Path :$target = '/mnt'.IO) is export {
+    my $source = $live.add('etc/X11/xorg.conf.d/00-keyboard.conf'); # created by set-keymap-and-delay-rate()
+    my $destination = $target.add('etc/X11/xorg.conf.d/00-keyboard.conf');
 
-    die unless $source.IO.e;
-    $destination.IO.parent.mkdir();
-    $source.IO.copy($destination);
+    die unless $source.e;
+    copy-target-file($source, $destination);
 }
 
 sub test-keymap() returns Int is export {

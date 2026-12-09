@@ -24,6 +24,7 @@ use JSON::Fast;
 use Logging;
 use RunAndLog;
 use Settings;
+use TargetFiles;
 
 sub is-secure-password(
     Str $passphrase,
@@ -390,7 +391,7 @@ sub format-and-mount-root-partition(Str $partition) {
             # the boot process to require only a single passphrase prompt in
             # ZFSBootMenu rather than a second prompt from the initramfs.
             # See: https://docs.zfsbootmenu.org/en/latest/general/native-encryption.html
-            run-and-echo('mkdir', '-p', '/mnt/etc/zfs');
+            create-target-directory('/mnt/etc/zfs');
             run-and-echo('cp', $zfs-key-file, '/mnt/etc/zfs/ditana-root.key');
             run-and-echo('chmod', '000', '/mnt/etc/zfs/ditana-root.key');
             run-and-echo('zfs', 'set', 'keylocation=file:///etc/zfs/ditana-root.key', 'ditana-root');
@@ -400,8 +401,7 @@ sub format-and-mount-root-partition(Str $partition) {
         run-and-echo('zpool', 'set', 'bootfs=ditana-root/ROOT/default', 'ditana-root');
         run-and-echo('zpool', 'set', 'cachefile=/etc/zfs/zpool.cache', 'ditana-root');
 
-        run-and-echo('mkdir', '-p', '/mnt/etc/zfs');
-        '/etc/zfs/zpool.cache'.IO.copy('/mnt/etc/zfs/zpool.cache');
+        copy-target-file('/etc/zfs/zpool.cache', '/mnt/etc/zfs/zpool.cache');
 
         run-and-echo('zpool', 'sync');
 
@@ -442,18 +442,32 @@ sub format-and-mount-root-partition(Str $partition) {
         Logging.echo("Mounting the root partition $target-partition");
         run-and-echo('mount', '-t', $filesystem, '-o', $mount-opts, $target-partition, '/mnt');
 
-        if $s.get('btrfs-filesystem') {
-            $mount-opts = ',' ~ $mount-opts if $mount-opts;
-
-            run-and-echo('btrfs', 'subvolume', 'create', '/mnt/@');
-            run-and-echo('btrfs', 'subvolume', 'create', '/mnt/@home');
-            run-and-echo('umount', '/mnt');
-
-            run-and-echo('mount', '-t', 'btrfs', '-o', "subvol=@,compress=zstd{$mount-opts}", $target-partition, '/mnt');
-            run-and-echo('mkdir', '/mnt/home');
-            run-and-echo('mount', '-t', 'btrfs', '-o', "subvol=@home,compress=zstd{$mount-opts}", $target-partition, '/mnt/home');
-        }
+        create-btrfs-subvolumes($target-partition, $mount-opts) if $s.get('btrfs-filesystem');
     }
+}
+
+#| Create the subvolumes of a btrfs root file system mounted at $target -- @,
+#| which serves as / in the new system, and @home, which serves as its /home
+#| -- and mount them in place of the file system itself.
+sub create-btrfs-subvolumes(Str $partition, Str $mount-opts, IO::Path :$target = '/mnt'.IO) is export {
+    my $options = $mount-opts ?? ",$mount-opts" !! '';
+    my $root = $target.add('@');
+    my $home = $target.add('@home');
+
+    run-and-echo('btrfs', 'subvolume', 'create', ~$root);
+    run-and-echo('btrfs', 'subvolume', 'create', ~$home);
+    # The kernel gives the top directory of a new subvolume 0777 minus the
+    # umask set by the creator. With 027, /home would then be 0750, and an
+    # ordinary user would be unable to reach their own home directory. / would
+    # not stay that way: the rsync in copy-files-into-chroot-before-pacstrap
+    # later sets the mode of /mnt itself, to that of its source with a+rx
+    # added. @ is set here all the same, so that / does not depend on that copy.
+    run-and-echo('chmod', '0755', ~$root, ~$home);
+    run-and-echo('umount', ~$target);
+
+    run-and-echo('mount', '-t', 'btrfs', '-o', "subvol=@,compress=zstd$options", $partition, ~$target);
+    create-target-directory($target.add('home'));
+    run-and-echo('mount', '-t', 'btrfs', '-o', "subvol=@home,compress=zstd$options", $partition, ~$target.add('home'));
 }
 
 sub partition-with-sgdisk(Str $install-disk) {

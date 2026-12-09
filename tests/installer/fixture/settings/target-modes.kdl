@@ -1,0 +1,64 @@
+// What the steps that write into the new system read, so that target-modes.t
+// can run them against this fixture: Settings.get stops at a setting it does
+// not recognize. Everything but host-dpi is off or empty by default, which
+// changes nothing for the other tests, and target-modes.t enables what a step
+// needs in order to write anything at all. host-dpi has the default of
+// ditana-config, and only set-host-dpi-for-xfce, which target-modes.t alone
+// runs, reads it.
+
+// Detected from the user in ditana-config. A plain value here, as the tests
+// execute under an ordinary user and still want the paths associated with a
+// real installation.
+- name="real-install" default-value=#false
+
+// curate-chroot-files writes /etc/hosts exclusively when this is on.
+- name="enable-network" default-value=#false
+
+// The default of ditana-config.
+- name="host-dpi" default-value=144
+
+// What create-kernel-configuration processes, everything, and the setting it
+// writes.
+- name="kernel-options" default-value=""
+- name="kernel-option-swapp" default-value=#false
+- name="kernel-option-fwdpe" default-value=#false
+- name="kernel-option-inita" default-value=#false
+- name="kernel-option-initf" default-value=#false
+- name="kernel-option-spec2" default-value=#false
+- name="kernel-option-l1tff" default-value=#false
+- name="kernel-option-mdsfu" default-value=#false
+- name="kernel-option-tsxaa" default-value=#false
+- name="kernel-option-meltd" default-value=#false
+- name="kernel-option-mmios" default-value=#false
+- name="kernel-option-retbl" default-value=#false
+- name="kernel-option-srsom" default-value=#false
+- name="kernel-option-gdsfo" default-value=#false
+- name="kernel-option-rfdso" default-value=#false
+- name="kernel-option-mitof" default-value=#false
+- name="kernel-option-ibtof" default-value=#false
+- name="kernel-option-zswap" default-value=#false
+- name="install-nvidia-proprietary" default-value=#false
+- name="install-nvidia-opensource" default-value=#false
+- name="enable-auditd" default-value=#false
+
+// Without one of each, create-mimeapps-list, generate-autostart-entries, and
+// prefetch-flatpaks perform no output.
+- name="has-mime-default" default-value=#false {
+    mime-defaults {
+        - "probe-editor.desktop" "text/plain" "text/x-log"
+    }
+}
+- name="has-autostart-entry" default-value=#false {
+    autostart {
+        - "XFCE;" "/usr/lib/ditana/probe-login.sh"
+    }
+}
+- name="has-flatpak" default-value=#false {
+    flatpak-packages "org.example.Probe"
+}
+
+// copy-files-into-chroot-after-pacstrap copies what an enabled setting lists
+// under files. ditana-config lists the installation log among them.
+- name="has-installation-log" default-value=#false {
+    files "/var/log/install_ditana.log"
+}

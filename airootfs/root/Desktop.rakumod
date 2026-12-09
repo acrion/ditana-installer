@@ -19,11 +19,11 @@
 
 use v6.d;
 use Settings;
+use TargetFiles;
 
-sub set-host-dpi-for-xfce() is export
+sub set-host-dpi-for-xfce(IO::Path :$target = '/mnt'.IO) is export
 {
     # This file is evaluated by package xfce-display-config-observer, see /usr/lib/xfce4/display-config-observer/updater.sh of package 
-    my $basedir = "/mnt/etc/skel/.config/xfce4/display-config-observer/dpi";
-    $basedir.IO.mkdir;
-    "$basedir/value".IO.spurt(Settings.instance.get("host-dpi"));
+    my $basedir = $target.add('etc/skel/.config/xfce4/display-config-observer/dpi');
+    write-target-file($basedir.add('value'), Settings.instance.get("host-dpi"));
 }

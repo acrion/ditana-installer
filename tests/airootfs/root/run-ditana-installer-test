@@ -19,10 +19,11 @@
 # You should have received a copy of the GNU General Public License
 # along with Ditana Installer. If not, see <https://www.gnu.org/licenses/>.
 
-# Tests for answer_file_present in run-ditana-installer.sh, which decides
-# whether the rescue prompt is shown on a machine that already carries Ditana.
-# The block is cut from the script between its markers and run with a stand-in
-# for mount that copies a directory into the mount point.
+# Tests for run-ditana-installer.sh: the umask under which it initiates all
+# processes, and answer_file_present, which decides whether the rescue prompt
+# is shown on a machine that already carries Ditana. That block is cut from the
+# script between its markers and run with a stand-in for mount that copies a
+# directory into the mount point.
 #
 # Why it exists: an answer file means an installation is wanted, and a nightly
 # loop reinstalling over yesterday's system must not be held by a prompt. A
@@ -43,6 +44,76 @@ BLOCK="$(sed -n '/^# --- BEGIN answer-file-present/,/^# --- END answer-file-pres
 pass=0; fail=0
 ok() { printf '  ok   %s\n' "$1"; pass=$((pass+1)); }
 no() { printf '  FAIL %s\n' "$1"; fail=$((fail+1)); }
+
+# The wrapper establishes umask 022 before any other action, ensuring that
+# anything created without an explicitly defined mode -- by pacstrap, which
+# allows the umask to govern the directories on the way to its own, and by the
+# chroot scripts -- is not influenced by the login.defs of the medium. Here,
+# the whole wrapper executes, initiated under 027, with stand-ins for the
+# programs it calls. The stand-in for main.raku, which the tmux session runs,
+# and the one for rescue.sh, which the wrapper sources during rescue mode,
+# record the umask they receive. whoami reports root exclusively in rescue
+# mode, when blkid finds a Ditana installation and dialog answers yes.
+#
+# tmux runs the command of a new session under the umask of its server, not
+# under that of the client asking for it, and so does the stand-in: a server
+# the wrapper starts itself has the wrapper's umask, while one that is already
+# running, given as TMUX_SERVER_UMASK, keeps its own. Only the umask the
+# session sets reaches the installer through such a server.
+#
+# reboot, which the wrapper runs when the rescue prompt is declined and file
+# systems are mounted, has a stand-in too. No run here declines the prompt,
+# but should the dialog stand-in ever answer no, the test must not reboot the
+# machine it runs on.
+first_command="$(grep -v -E '^[[:space:]]*(#|$)' "$WRAPPER" | head -n 1)"
+[[ $first_command == "umask 022" ]] && ok "umask 022 is the wrapper's first command" \
+    || no "umask 022 is the wrapper's first command, not: $first_command"
+
+# $1: installer or rescue, whichever is to report; $2: the umask of a tmux
+# server that is already running, empty when the wrapper starts one itself.
+umask_seen_by() {
+    local run="$WORK/umask-$1${2:+-server-$2}"
+    mkdir -p "$run/bin"
+    cat > "$run/bin/tmux" <<'EOF'
+#!/bin/sh
+[ "$1" = new-session ] || exit 0
+shift
+while [ $# -gt 0 ]; do
+    case $1 in
+        -c) cd "$2" || exit 1; shift 2 ;;
+        -s) shift 2 ;;
+        -d) shift ;;
+        *) break ;;
+    esac
+done
+[ -n "$TMUX_SERVER_UMASK" ] && umask "$TMUX_SERVER_UMASK"
+exec "$@"
+EOF
+    printf '#!/bin/sh\necho %s\n' "$([[ $1 == rescue ]] && echo root || echo operator)" > "$run/bin/whoami"
+    printf '#!/bin/sh\nexit 0\n' > "$run/bin/blkid"
+    printf '#!/bin/sh\nexit 0\n' > "$run/bin/dialog"
+    printf '#!/bin/sh\nexit 0\n' > "$run/bin/reboot"
+    chmod +x "$run/bin/"*
+    printf '#!/bin/sh\necho "installer $(umask)" >> "$SEEN"\n' > "$run/main.raku"
+    chmod +x "$run/main.raku"
+    printf 'echo "rescue $(umask)" >> "$SEEN"\n' > "$run/rescue.sh"
+    : > "$run/ditana-version.sh"
+    (
+        cd "$run" || exit 1
+        umask 027
+        export PATH="$run/bin:$PATH" TERM=dumb SEEN="$run/seen" CMDLINE_FILE="$run/cmdline" \
+               CONFIG_DEVICE="$run/device" ROOT_ANSWER_FILE="$run/autoinstall.kdl" \
+               TMUX_SERVER_UMASK="${2:-}"
+        timeout 20 bash "$WRAPPER" > /dev/null 2>&1
+    )
+    grep "^$1 " "$run/seen" 2>/dev/null | head -n 1
+}
+[[ $(umask_seen_by installer) == "installer 0022" ]] && ok "started under 027, the wrapper starts the installer under 022" \
+    || no "started under 027, the wrapper starts the installer under 022"
+[[ $(umask_seen_by installer 077) == "installer 0022" ]] && ok "also through a tmux server that is already running under 077" \
+    || no "also through a tmux server that is already running under 077"
+[[ $(umask_seen_by rescue) == "rescue 0022" ]] && ok "and the rescue system as well" \
+    || no "and the rescue system as well"
 
 # $1: what /proc/cmdline holds; $2: the files on the config drive (empty: no
 # drive; "unmountable": a drive that cannot be mounted); $3: 1 when

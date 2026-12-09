@@ -31,6 +31,10 @@ my $bin = $scratch.child('bin');
 $bin.mkdir;
 my $arguments = $scratch.child('mount-arguments');
 
+# The installer creates the mount point itself before invoking mount, so the
+# new system's root is a scratch directory in this case.
+my $target = $scratch.child('mnt');
+
 $bin.child('mount').spurt: q:to/SH/.subst('__ARGUMENTS__', $arguments.absolute, :g);
     #!/bin/sh
     printf '%s\n' "$@" > '__ARGUMENTS__'
@@ -41,7 +45,7 @@ $bin.child('mount').chmod(0o755);
 #| What mount-bootloader-partition hands to mount, one argument per element.
 sub mounted() {
     $arguments.unlink if $arguments.e;
-    mount-bootloader-partition();
+    mount-bootloader-partition(:$target);
     $arguments.e ?? $arguments.lines.List !! ();
 }
 
@@ -69,7 +73,7 @@ Settings.instance.set('uefi', True);
 Settings.instance.set('bootloader-partition', '/dev/test-efi');
 my @mounted = mounted();
 
-is-deeply @mounted.tail(2).List, ('/dev/test-efi', '/mnt/boot/efi'),
+is-deeply @mounted.tail(2).List, ('/dev/test-efi', ~$target.add('boot/efi')),
     'the EFI partition is mounted at /boot/efi of the new system';
 my %mask = fat-masks(@mounted);
 ok root-only(%mask<directory>),
@@ -91,7 +95,7 @@ Settings.instance.set('zfs-filesystem', True);
 Settings.instance.set('bootloader-partition', '/dev/test-efi-zfs');
 @mounted = mounted();
 
-is-deeply @mounted.tail(2).List, ('/dev/test-efi-zfs', '/mnt/boot/efi'),
+is-deeply @mounted.tail(2).List, ('/dev/test-efi-zfs', ~$target.add('boot/efi')),
     'with ZFS as well, the EFI partition is mounted at /boot/efi of the new system';
 %mask = fat-masks(@mounted);
 ok root-only(%mask<directory>),
@@ -109,12 +113,13 @@ Settings.instance.set('zfs-filesystem', True);
 Settings.instance.set('bootloader-partition', '/dev/test-bios');
 @mounted = mounted();
 
-is-deeply @mounted.tail(2).List, ('/dev/test-bios', '/mnt/boot/syslinux'),
+is-deeply @mounted.tail(2).List, ('/dev/test-bios', ~$target.add('boot/syslinux')),
     'without UEFI, the bootloader partition for ZFS is mounted at /boot/syslinux';
 nok fat-masks(@mounted),
     'and without the masks, which are no option of ext4';
 
 .unlink for ($bin.child('mount'), $arguments).grep(*.e);
+run('rm', '-rf', $target.absolute);
 $bin.rmdir;
 $scratch.rmdir;
 

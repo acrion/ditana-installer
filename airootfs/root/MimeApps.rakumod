@@ -20,15 +20,16 @@
 use v6.d;
 use Settings;
 use Logging;
+use TargetFiles;
 
-sub create-mimeapps-list() is export {
+sub create-mimeapps-list(IO::Path :$target = '/mnt'.IO) is export {
     Logging.log("Creating MIME applications list from KDL settings...");
 
     my $s = Settings.instance;
     my $mimeapps-path = $s.get("real-install")
-        ?? "/mnt/usr/share/applications/mimeapps.list"
+        ?? ~$target.add('usr/share/applications/mimeapps.list')
         !! "/tmp/ditana-mimeapps.list";
-    $mimeapps-path.IO.parent.mkdir unless $mimeapps-path.IO.parent.d;
+    create-target-directory($mimeapps-path.IO.parent);
 
     my %mime = $s.get-mime-defaults();
 
@@ -38,7 +39,7 @@ sub create-mimeapps-list() is export {
             $content ~= "{$pair.key}={$pair.value}\n";
         }
 
-        $mimeapps-path.IO.spurt($content);
+        write-target-file($mimeapps-path, $content);
         Logging.log("Created MIME applications list at $mimeapps-path with {%mime.elems} associations.");
     } else {
         Logging.log("No MIME defaults configured in active settings.");

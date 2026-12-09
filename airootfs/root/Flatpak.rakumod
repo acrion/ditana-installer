@@ -20,14 +20,15 @@
 use v6.d;
 use Logging;
 use Settings;
+use TargetFiles;
 
-constant PENDING-FILE = '/mnt/var/lib/ditana/flatpak-pending';
+constant PENDING-FILE = 'var/lib/ditana/flatpak-pending';
 
 # Writes the list of selected Flatpak applications to a pending file in the
 # target system. The actual installation happens at first boot via the
 # ditana-flatpak-finalize.service systemd unit, which blocks greetd until
 # completion to avoid post-login waits.
-sub prefetch-flatpaks() is export {
+sub prefetch-flatpaks(IO::Path :$target = '/mnt'.IO) is export {
     my @apps = Settings.instance.get-installed-flatpak-packages;
 
     unless @apps {
@@ -35,9 +36,7 @@ sub prefetch-flatpaks() is export {
         return;
     }
 
-    my $dir = PENDING-FILE.IO.parent;
-    $dir.mkdir unless $dir.e;
-
-    PENDING-FILE.IO.spurt(@apps.join("\n") ~ "\n");
-    Logging.log("Wrote pending list to {PENDING-FILE}: {@apps.join(', ')}");
+    my $pending = $target.add(PENDING-FILE);
+    write-target-file($pending, @apps.join("\n") ~ "\n");
+    Logging.log("Wrote pending list to $pending: {@apps.join(', ')}");
 }

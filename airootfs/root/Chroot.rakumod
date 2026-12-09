@@ -23,6 +23,7 @@ use HeadlessAccess;
 use Logging;
 use RunAndLog;
 use Settings;
+use TargetFiles;
 
 my Str @additional-root-script-steps;
 
@@ -34,14 +35,13 @@ sub add-chrooted-step(Str $commands) is export {
     "bind-mount/root/installation-steps.sh".IO.spurt($commands.chomp ~ "\n", :append);
 }
 
-sub create-hostid() is export {
+sub create-hostid(IO::Path :$live = '/'.IO, IO::Path :$target = '/mnt'.IO) is export {
     # Create a unique /etc/hostid even if the filesystem is not ZFS. While /etc/hostid may only have
     # historical relevance outside of ZFS, creating a unique hostid is consistent with the original
     # design intent and does no harm. This ensures that the `hostid' command does not return a default
     # value such as 007f0101. After all, the `hostid' utility is still part of the GNU core utilities.
     run-and-echo("zgenhostid"); # Note that zgenhostid is always available in the live ISO, but not inside chroot
-    mkdir('mnt/etc');
-    die unless '/etc/hostid'.IO.copy('/mnt/etc/hostid');
+    copy-target-file($live.add('etc/hostid'), $target.add('etc/hostid'));
 }
 
 sub copy-files-into-chroot-before-pacstrap() is export {
@@ -58,8 +58,8 @@ sub copy-files-into-chroot-before-pacstrap() is export {
 #| anything rsync creates the source's mode masked by the umask -- so it can
 #| only ever take bits away, never add them.
 #|
-#| One half of that remains valid today. The umask is 022, as the installer
-#| starts from a login shell and the login.defs on the medium specifies this;
+#| One half of that remains valid today. The umask is set to 022, which
+#| run-ditana-installer.sh establishes before performing any other action;
 #| the 027 that Ditana sets by default is written by chroot-install.sh, and
 #| solely within the installed system. The copy does not rely on this,
 #| however, and tests/installer/before-pacstrap-modes.t runs it under 027.
@@ -90,44 +90,26 @@ sub before-pacstrap-rsync(Str $source, Str $target) is export {
         '--verbose', "$source/", "$target/";
 }
 
-sub copy-files-into-chroot-after-pacstrap() is export {
+sub copy-files-into-chroot-after-pacstrap(IO::Path :$target = '/mnt'.IO) is export {
     my $s = Settings.instance;
     my @files = $s.get-files-for-enabled-settings;
 
     for @files -> $file {
         my $src = "%*ENV<HOME>/folders{$file}";
-        my $dest = "/mnt{$file}";
+        my $dest = "{$target}{$file}";
 
         if $src.IO.e {
-            my $dest-dir = $dest.IO.dirname;
-            run-and-echo(|after-pacstrap-mkdir($dest-dir)) unless $dest-dir.IO.d;
+            create-target-directory($dest.IO.dirname);
             run-and-echo("cp", "--preserve=mode,timestamps", $src, $dest);
+            # The installation log is not shipped with the configuration:
+            # Logging creates it on the medium by opening it for appending, so
+            # it has 0666 minus the umask, and cp keeps that mode.
+            run-and-echo("chmod", "0644", $dest) if $file eq '/var/log/install_ditana.log';
             Logging.log("Copied $src to $dest");
         } else {
             die "File $src does not exist (required by settings)";
         }
     }
-}
-
-#| The command copy-files-into-chroot-after-pacstrap runs when the directory
-#| a file is destined for does not exist yet, as the argument list to run.
-#| It creates that directory and every missing one above it.
-#|
-#| As in before-pacstrap-rsync, the mode is stated rather than left to the
-#| umask. `mkdir -p` assigns to every directory it creates the mode
-#| remaining after the umask is applied, and its --mode reaches only the
-#| final directory in the chain: the intermediate ones still get the umask's
-#| setting. Thus, each missing directory is named, from the top down, and
-#| each is assigned 0755. A directory that already exists is not named, and
-#| retains its current mode.
-sub after-pacstrap-mkdir(Str $dir) is export {
-    my @missing;
-    my $path = $dir.IO;
-    until $path.d {
-        @missing.unshift(~$path);
-        $path .= parent;
-    }
-    'mkdir', '--mode=0755', |@missing;
 }
 
 #| Put one `key=value` into an os-release file, replacing what is there.
@@ -161,17 +143,17 @@ sub add-version(IO::Path:D $os-release-path = '/mnt/usr/lib/os-release'.IO) is e
         if $config-hash && $config-hash ne 'unknown';
 }
 
-sub curate-chroot-files() is export {
+sub curate-chroot-files(IO::Path :$live = '/'.IO, IO::Path :$target = '/mnt'.IO) is export {
     my $s = Settings.instance;
 
-    '/etc/pacman.d/mirrorlist'.IO.copy('/mnt/etc/pacman.d/mirrorlist');
-    '/mnt/etc/skel/.local/bin'.IO.mkdir;
+    copy-target-file($live.add('etc/pacman.d/mirrorlist'), $target.add('etc/pacman.d/mirrorlist'));
+    create-target-directory($target.add('etc/skel/.local/bin'));
 
     # https://wiki.archlinux.org/title/Installation_guide#Network_configuration
-    '/mnt/etc/hostname'.IO.spurt($s.get('host-name') ~ "\n");
+    write-target-file($target.add('etc/hostname'), $s.get('host-name') ~ "\n");
 
     if $s.get("enable-network") {
-        '/mnt/etc/hosts'.IO.spurt("# Static table lookup for hostnames.
+        write-target-file($target.add('etc/hosts'), "# Static table lookup for hostnames.
 # See hosts(5) for details.
 
 127.0.0.1  localhost
@@ -179,7 +161,6 @@ sub curate-chroot-files() is export {
 ff02::1    ip6-allnodes
 ff02::2    ip6-allrouters
 127.0.1.1  {$s.get('host-name')}.localdomain {$s.get('host-name')}");
-        '/mnt/etc/hosts'.IO.chmod(0o644)
     }
 }
 
@@ -395,9 +376,9 @@ sub generate-chroot-script() is export {
     add-chrooted-step(q{systemctl enable ditana-initialize-system.service});
 }
 
-sub generate-root-script() is export {
+sub generate-root-script(IO::Path :$target = '/mnt'.IO) is export {
     my $s = Settings.instance;
-    my $script-path = '/mnt/usr/lib/ditana/initialize-system-as-root';
+    my $script-path = $target.add('usr/lib/ditana/initialize-system-as-root');
 
     my $header = q:to/END/;
     #!/usr/bin/env bash
@@ -416,25 +397,23 @@ sub generate-root-script() is export {
 
     my $body = @steps ?? @steps.join("\n") !! "true";
 
-    $script-path.IO.dirname.IO.mkdir;
-    $script-path.IO.spurt($header ~ $body ~ "\n" ~ $footer);
-    $script-path.IO.chmod(0o755);
+    write-target-file($script-path, $header ~ $body ~ "\n" ~ $footer, mode => 0o755);
     Logging.log("Generated $script-path with {@steps.elems} steps");
 }
 
-sub get-session-setup-script-path returns Str {
+sub get-session-setup-script-path(IO::Path :$target = '/mnt'.IO) returns Str {
     Settings.instance.get("real-install")
-        ?? "/mnt/usr/lib/ditana/session-setup"
+        ?? ~$target.add('usr/lib/ditana/session-setup')
         !! "/tmp/ditana-session-setup";
 }
 
-sub generate-session-setup() is export {
+sub generate-session-setup(IO::Path :$target = '/mnt'.IO) is export {
     my $s = Settings.instance;
     my @once-scripts = $s.get-first-login-scripts();
     my @always-scripts = $s.get-login-scripts();
 
     # Generate /usr/lib/ditana/session-setup which sources all registered scripts
-    my $setup-script-path = get-session-setup-script-path();
+    my $setup-script-path = get-session-setup-script-path(:$target);
     my $setup-content = "#!/bin/bash\n";
     $setup-content ~= "# Generated by Ditana installer — sources login scripts before the DE starts.\n\n";
 
@@ -451,9 +430,7 @@ sub generate-session-setup() is export {
         $setup-content ~= "[ -x \"$script\" ] && . \"$script\"\n";
     }
 
-    $setup-script-path.IO.dirname.IO.mkdir;
-    $setup-script-path.IO.spurt($setup-content);
-    $setup-script-path.IO.chmod(0o755);
+    write-target-file($setup-script-path, $setup-content, mode => 0o755);
 
     Logging.log("Generated login scripts wrapper with {@once-scripts.elems + @always-scripts.elems} external script references");
 }
@@ -495,14 +472,14 @@ sub generate-session-setup-script() is export {
     Logging.log("Updated login scripts wrapper with {@once-lines.elems + @always-lines.elems} inline command line(s)");
 }
 
-sub generate-autostart-entries() is export {
+sub generate-autostart-entries(IO::Path :$target = '/mnt'.IO) is export {
     my $s = Settings.instance;
     my @entries = $s.get-autostart-entries;
     my $autostart-dir = $s.get("real-install")
-        ?? '/mnt/etc/xdg/autostart'
+        ?? ~$target.add('etc/xdg/autostart')
         !! "/tmp/ditana-autostart";
 
-    run-and-echo("mkdir", "-p", $autostart-dir) unless $autostart-dir.IO.d;
+    create-target-directory($autostart-dir);
 
     for @entries -> $entry {
         my ($only-show-in, $script-path) = @($entry);
@@ -521,7 +498,7 @@ sub generate-autostart-entries() is export {
         }
         $content ~= "Terminal=false\n";
 
-        $desktop-path.IO.spurt($content);
+        write-target-file($desktop-path, $content);
         Logging.log("Generated autostart entry: $desktop-path");
     }
 }

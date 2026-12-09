@@ -21,6 +21,7 @@ use v6.d;
 use Logging;
 use RunAndLog;
 use Settings;
+use TargetFiles;
 
 my @active-mounts;
 
@@ -54,7 +55,7 @@ sub prepare-bind-target(Str $target --> Str) is export {
         unlink $target;
     }
 
-    $target.IO.spurt unless $target.IO.e;
+    write-target-file($target, '') unless $target.IO.e;
     $displaced;
 }
 
@@ -73,10 +74,9 @@ sub restore-bind-target(Str $target, Str $link) is export {
 sub create-bind-mount(Str $source, Str $target) is export {
 
     if $source.IO.d {
-        mkdir $target unless $target.IO.d;
+        create-target-directory($target);
     } else {
-        my $target-dir = $target.IO.dirname;
-        mkdir $target-dir unless $target-dir.IO.d;
+        create-target-directory($target.IO.dirname);
         my $displaced = prepare-bind-target($target);
         if $displaced {
             Logging.echo("'$target' was a symlink to '$displaced'; put aside for the bind mount and restored afterwards");
@@ -91,7 +91,13 @@ sub create-bind-mount(Str $source, Str $target) is export {
 
 sub create-mount(Str $source, Str $target, Str :$options) is export {
     my @options = $options ?? ('-o', $options) !! ();
-    run-and-echo("mount", "--mkdir", |@options, $source, $target);
+    # The mount point is created here, not via `mount --mkdir`: that calls
+    # mkdir(2) with 0755 and leaves the result to the umask, affecting both the
+    # mount point and every directory along the path. On ZFS, /boot is such a
+    # directory -- a component of the root dataset, created en route to
+    # /boot/efi or /boot/syslinux -- and pacman keeps the mode it finds there.
+    create-target-directory($target);
+    run-and-echo("mount", |@options, $source, $target);
     @active-mounts.push: $target;
     Logging.echo("Mounted '$source' at '$target'");
 }
@@ -117,7 +123,7 @@ sub mount-bootimage-partition() is export {
     create-mount("$bootimage-partition", "/mnt/boot")
 }
 
-sub mount-bootloader-partition() is export {
+sub mount-bootloader-partition(IO::Path :$target = '/mnt'.IO) is export {
     my $bootloader-partition = Settings.instance.get('bootloader-partition');
 
     if Settings.instance.get("uefi") {
@@ -137,10 +143,10 @@ sub mount-bootloader-partition() is export {
         # The masks are the ones systemd selects when it mounts an EFI
         # partition on its own. They set file permissions to 0600 and directory
         # permissions to 0700.
-        create-mount("$bootloader-partition", "/mnt/boot/efi", options => 'fmask=0177,dmask=0077');
+        create-mount("$bootloader-partition", ~$target.add('boot/efi'), options => 'fmask=0177,dmask=0077');
     } elsif Settings.instance.get("zfs-filesystem") {
         Logging.echo("Mounting the Syslinux bootloader partition $bootloader-partition");
-        create-mount("$bootloader-partition", "/mnt/boot/syslinux")
+        create-mount("$bootloader-partition", ~$target.add('boot/syslinux'))
     }
 }
 

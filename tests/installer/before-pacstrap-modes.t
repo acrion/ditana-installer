@@ -48,10 +48,10 @@ run('sh', '-c', "umask 077; mkdir -p '{$source.absolute}/usr/lib' '{$target.abso
 is mode-of($source.child('usr').absolute), '700',
     'the source really is a checkout of the kind that caused this';
 
-# 027 is not the umask with which the installer operates: the login.defs on the
-# medium says 022, and chroot-install.sh writes Ditana's default of 027 solely
-# into the installed system. The copy nevertheless operates under 027,
-# guaranteeing correctness regardless of the medium's umask.
+# 027 is not the umask with which the installer operates:
+# run-ditana-installer.sh configures 022, and chroot-install.sh writes Ditana's
+# default of 027 solely into the installed system. The copy nevertheless
+# operates under 027, guaranteeing correctness regardless of the medium's umask.
 my @rsync = before-pacstrap-rsync($source.absolute, $target.absolute);
 my $proc = run('sh', '-c', 'umask 027 && exec "$@"', 'sh', |@rsync, :out, :err);
 $proc.out.slurp(:close);

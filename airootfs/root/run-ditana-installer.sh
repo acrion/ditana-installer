@@ -19,6 +19,16 @@
 # You should have received a copy of the GNU General Public License
 # along with Ditana Installer. If not, see <https://www.gnu.org/licenses/>.
 
+# Before anything else. Whatever the installer and the programs it starts
+# create without stating a mode gets its mode from the umask: pacstrap leaves
+# the directories on the way to its own to it, and so do the chroot scripts in
+# chroot-install.sh and ditana-config, and the rescue system below. The
+# login.defs of the medium also specifies 022, but the installation must not
+# depend on a file from the medium. The tmux session below sets 022 once more
+# for the installer: a tmux server that is already running would not pass
+# this one on.
+umask 022
+
 # Apply the Ditana VT palette. OSC P sequences are interpreted only by
 # the Linux console driver — on graphical terminals (xterm, kitty, foot,
 # serial consoles) they would surface as visible garbage, so we gate on
@@ -112,7 +122,13 @@ while true; do
                       # script that runs setfont again before re-entry.
     tmux kill-session -t ditana 2>/dev/null || true
 
+    # A new session gets the umask of the tmux server, not that of the client
+    # that asks for it. The umask set at the top reaches the installer only
+    # through a server this wrapper starts itself; one that is already
+    # running, from an SSH session for instance, passes on its own. Hence the
+    # session sets it once more.
     tmux new-session -s ditana -d -c "$(pwd)" sh -c '
+        umask 022
         dialog --infobox "Loading Ditana GNU/Linux Installer..." 3 50
         ./main.raku
     '
