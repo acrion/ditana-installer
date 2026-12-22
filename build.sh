@@ -619,7 +619,7 @@ if ! tests/airootfs/root/diagnose-boot-test; then
     exit 1
 fi
 if ! tests/airootfs/root/rescue-test; then
-    echo "Refusing to build: the tests of the rescue system's boot repair above did not pass." >&2
+    echo "Refusing to build: the tests of the rescue system above did not pass." >&2
     exit 1
 fi
 if ! tests/airootfs/root/zprofile-test; then

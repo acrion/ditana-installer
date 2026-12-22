@@ -91,6 +91,19 @@ if [[ "$(whoami)" == "root" ]] && [[ ! -f /tmp/ditana-set-font.sh ]] \
         done < <(lsblk -no MOUNTPOINTS)
 
         if [[ -n "$UNEXPECTED_MOUNTS" ]]; then
+            # The shell of a restore may still be open on another console, with
+            # Timeshift's flag live still set, which rescue.sh clears only on
+            # leaving it. Set while the clock was ahead, the flag would survive
+            # the reboot, and the next restore in the installed system would
+            # delete the very system it runs from (timeshift-live-flags.sh).
+            # Cleared before the message, as whoever reads it may switch off
+            # instead.
+            DEVICE_NAME=$(blkid -L "ditana-root")
+            FSTYPE=$(lsblk -no FSTYPE "$DEVICE_NAME")
+            # shellcheck source=timeshift-live-flags.sh
+            source ./timeshift-live-flags.sh
+            clear_live_flags
+
             dialog --msgbox "Error: Unexpected filesystems are mounted.
 
 The following mounts were detected:

@@ -19,22 +19,34 @@
 # You should have received a copy of the GNU General Public License
 # along with Ditana Installer. If not, see <https://www.gnu.org/licenses/>.
 
-# Tests for the boot repair the rescue system provides before its shell. The
-# block is extracted from airootfs/root/rescue.sh between its BEGIN and END
-# markers and run against mock implementations: diagnose-boot.sh is a script
-# that responds according to instructions, dialog, reboot, and every command
-# that interacts with a disk are functions that log their invocation and return
-# values based on the scenario. No imports, partitions, mounts, or reboots
-# occur.
+# Tests for the boot repair the rescue system provides before its shell, and
+# for what it does about a restore: the reboot it asks for afterwards, the flag
+# live it clears in Timeshift's snapshots, and the mounts an earlier entry left
+# at /mnt. Each of the two has a block of its own, which is extracted from
+# airootfs/root/rescue.sh between its BEGIN and END markers and run against
+# mock implementations: diagnose-boot.sh is a script that responds according to
+# instructions, dialog, reboot, and every command that interacts with a disk
+# are functions, for the second block programs, that log their invocation and
+# return values based on the scenario. No imports, partitions, mounts, or
+# reboots occur.
+#
+# The flag is cleared by timeshift-live-flags.sh, which run-ditana-installer.sh
+# uses as well, before the reboot it forces while something is still mounted.
+# That is tested here too, with the whole wrapper run against the same
+# stand-ins.
 
 set -uo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 RESCUE="$HERE/../../../airootfs/root/rescue.sh"
+INSTALLER="$HERE/../../../airootfs/root/run-ditana-installer.sh"
 # Finding and appending the medium lives in a library that rescue.sh sources
 # and ditana-report shares; the block below sources it from the working tree.
 MEDIUM_LIB="$HERE/../../../airootfs/root/diagnosis-medium.sh"
 [[ -f $MEDIUM_LIB ]] || { echo "FAIL: $MEDIUM_LIB is missing"; exit 1; }
+# Likewise the flag live, which the second block and the wrapper clear.
+LIVE_LIB="$HERE/../../../airootfs/root/timeshift-live-flags.sh"
+[[ -f $LIVE_LIB ]] || { echo "FAIL: $LIVE_LIB is missing"; exit 1; }
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
@@ -43,9 +55,13 @@ ok() { printf '  ok   %s\n' "$1"; pass=$((pass+1)); }
 no() { printf '  FAIL %s\n' "$1"; fail=$((fail+1)); }
 has()    { if [[ $2 == *"$3"* ]]; then ok "$1"; else no "$1 -- missing: $3"; fi }
 hasnot() { if [[ $2 != *"$3"* ]]; then ok "$1"; else no "$1 -- unexpected: $3"; fi }
+# $3 is in $2, and $4 comes somewhere after it.
+before() { if [[ $2 == *"$3"*"$4"* ]]; then ok "$1"; else no "$1 -- not in this order: $3, then $4"; fi }
 
 BLOCK="$(sed -n '/^# --- BEGIN boot-repair/,/^# --- END boot-repair/p' "$RESCUE")"
 [[ -n $BLOCK ]] || { echo "FAIL: the boot-repair markers are gone from rescue.sh"; exit 1; }
+RESTORE_BLOCK="$(sed -n '/^# --- BEGIN restore-reboot/,/^# --- END restore-reboot/p' "$RESCUE")"
+[[ -n $RESTORE_BLOCK ]] || { echo "FAIL: the restore-reboot markers are gone from rescue.sh"; exit 1; }
 
 # The stand-in for diagnose-boot.sh. During a dry run, it outputs the same
 # content as the actual script does on the machine this was written for,
@@ -331,6 +347,562 @@ command mkdir -p "$WORK/diagnosis/$id"
 drive zfs_member 3 0 n
 has "the dialog says how many and when the last was made" "$DIALOGS" \
     "This medium holds 2 earlier report(s) of this machine, the latest from 20261024-111111."
+
+# From here on, the block for the reboot after a restore. The stand-ins are
+# programs this time, found through PATH by the names of those they replace, as
+# set -m makes no difference to a function. $WORK/mounted is what findmnt prints
+# for /mnt, one line for each mount there: the subvolume @ on btrfs, the place
+# Timeshift moved it to once it has restored a snapshot, and the root of any
+# other filesystem. $WORK/restored is what /run keeps until the reboot.
+#
+# $WORK/disk is the top level of the btrfs filesystem, where Timeshift keeps its
+# snapshots, and $WORK/top the place clear_live_flags mounts it at: the stand-in
+# for mount puts a link to the disk there, so that what is written there lands
+# on the disk, and the one for umount leaves the empty directory behind.
+# Mounted again while it still is, it stays as it is, as a mount on top would
+# show the same.
+# $WORK/proc stands for /proc, where the block looks for processes with their
+# working directory in /mnt. It holds none unless a case puts one there.
+export WORK RESTORED="$WORK/restored" BTRFS_TOP="$WORK/top" PROC_DIR="$WORK/proc"
+export MOVED=/timeshift-btrfs/snapshots/2026-12-17_14-58-04/@
+mkdir "$WORK/bin" "$WORK/proc"
+cat > "$WORK/bin/stand-in" <<'EOF'
+#!/usr/bin/env bash
+call="${0##*/} $*"
+printf '%s\n' "$call" >> "$WORK/system"
+case "$call" in
+    "whoami ")                            echo root ;;
+    "blkid -L ditana-root")               echo /dev/vda4 ;;
+    "blkid "*)                            exit 2 ;;
+    # What run-ditana-installer.sh lists to find whatever is still mounted.
+    "lsblk -no MOUNTPOINTS")              [[ -s $WORK/mounted ]] && echo /mnt; echo /run/archiso/bootmnt ;;
+    "lsblk "*)                            echo "$ROOT_FSTYPE" ;;
+    "findmnt "*" FSROOT "*/mnt)           cat "$WORK/mounted" ;;
+    "mountpoint -q "*/mnt)                [[ -s $WORK/mounted ]] ;;
+    # As umount -R of util-linux 2.42 on the medium does: every mount at /mnt
+    # goes, also one on top of another.
+    "umount -R "*/mnt)                    : > "$WORK/mounted" ;;
+    "mount -o subvol=@,"*)                echo /@ >> "$WORK/mounted" ;;
+    "mount /dev/vda4 "* | "zfs mount -a") echo / >> "$WORK/mounted" ;;
+    "mount --mkdir -o subvolid=5 /dev/vda4 $BTRFS_TOP")
+        [[ -z $TOP_FAILS ]] || exit 32
+        [[ -L $BTRFS_TOP ]] || { rmdir "$BTRFS_TOP" 2> /dev/null; ln -s "$WORK/disk" "$BTRFS_TOP"; } ;;
+    "umount $BTRFS_TOP")
+        [[ -z $TOP_STAYS ]] || exit 32
+        rm "$BTRFS_TOP" && mkdir "$BTRFS_TOP" ;;
+    "arch-chroot "*)
+        if [[ $SHELL_DOES == restore ]]; then
+            # Timeshift moves @ into a snapshot of its own and marks that live.
+            echo "$MOVED" > "$WORK/mounted"
+            mkdir -p "$WORK/disk${MOVED%/@}" && cp "$WORK/moved.json" "$WORK/disk${MOVED%/@}/info.json"
+        fi
+        # The shell in there is interactive and takes the terminal for a process
+        # group of its own. arch-chroot runs it in a PID namespace, from where
+        # it cannot give the terminal back, just as if it were killed.
+        bash -mc 'kill -KILL $$' 2> /dev/tty
+        exit "$LEFT_WITH" ;;
+    "dialog "*)
+        printf '%s\n' "$*" >> "$WORK/dialogs"
+        ps -o pgid=,tpgid= -p $$ | awk '{ print ($1 == $2 ? "foreground" : "background") }' > "$WORK/terminal"
+        [[ $ANSWER == y ]] ;;
+    # The real reboot returns, and the script goes on until systemd ends it,
+    # at a moment nothing in the script can tell. The stand-in ends it at
+    # once, the earliest that moment can come: what has to be done before a
+    # reboot shows that it is, and nothing after it can be relied upon.
+    "reboot "*)                           echo reboot >> "$WORK/reboots"; kill -KILL "$PPID" ;;
+esac
+EOF
+chmod +x "$WORK/bin/stand-in"
+# whoami and tmux are there for run-ditana-installer.sh: the one tells it that
+# root has logged in, the other does nothing in place of the installer it would
+# start, should it ever get that far.
+for name in whoami blkid lsblk findmnt mountpoint mount umount cryptsetup zpool zfs arch-chroot dialog reboot tmux; do
+    ln -s stand-in "$WORK/bin/$name"
+done
+# sed -i as it fails on a filesystem that has turned read-only.
+mkdir "$WORK/bin-sed"
+cat > "$WORK/bin-sed/sed" <<EOF
+#!/usr/bin/env bash
+[[ \$1 == -i ]] && exit 4
+exec $(command -v sed) "\$@"
+EOF
+chmod +x "$WORK/bin-sed/sed"
+
+# The info.json of S1 and of the snapshot a restore of S1 moved @ into, as
+# Timeshift 26.11.2 wrote them in a test machine, with LIVE in place of the flag.
+# json-glib ends them without a newline.
+S1_JSON="$(cat <<'EOF'
+{
+  "created" : "1797511534",
+  "sys-uuid" : "ea86e5ee-a0a7-4667-a5a5-3609096f1261",
+  "sys-distro" : "Ditana rolling (7f749cf)",
+  "app-version" : "26.11.2",
+  "file_count" : "0",
+  "tags" : "ondemand",
+  "comments" : "S1",
+  "live" : "LIVE",
+  "type" : "btrfs",
+  "subvolumes" : {
+    "@home" : [
+      "@home",
+      "-1",
+      "0",
+      "0",
+      "ea86e5ee-a0a7-4667-a5a5-3609096f1261"
+    ],
+    "@" : [
+      "@",
+      "-1",
+      "0",
+      "0",
+      "ea86e5ee-a0a7-4667-a5a5-3609096f1261"
+    ]
+  }
+}
+EOF
+)"
+MOVED_JSON="$(cat <<'EOF'
+{
+  "created" : "1797515884",
+  "sys-uuid" : "ea86e5ee-a0a7-4667-a5a5-3609096f1261",
+  "sys-distro" : "Ditana rolling (7f749cf)",
+  "app-version" : "26.11.2",
+  "file_count" : "0",
+  "tags" : "ondemand",
+  "comments" : "Before restoring '2026-12-17 13:45:34'",
+  "live" : "LIVE",
+  "type" : "btrfs",
+  "subvolumes" : {
+    "@" : [
+      "@",
+      "-1",
+      "0",
+      "0",
+      "ea86e5ee-a0a7-4667-a5a5-3609096f1261"
+    ]
+  }
+}
+EOF
+)"
+S1_SNAPSHOT=2026-12-17_13-45-34
+MOVED_SNAPSHOT="${MOVED#/timeshift-btrfs/snapshots/}"; MOVED_SNAPSHOT="${MOVED_SNAPSHOT%/@}"
+# $1: one of the two, $2: its flag.
+info_json() { printf '%s' "${1/LIVE/$2}"; }
+info_json "$MOVED_JSON" true > "$WORK/moved.json"
+
+# $1: the name of a snapshot, $2: what its info.json holds.
+snapshot() {
+    mkdir -p "$WORK/disk/timeshift-btrfs/snapshots/$1/@"
+    printf '%s' "$2" > "$WORK/disk/timeshift-btrfs/snapshots/$1/info.json"
+}
+info() { cat "$WORK/disk/timeshift-btrfs/snapshots/$1/info.json"; }
+# The info.json of snapshot $1 is $2 to the byte.
+is() { cmp -s "$WORK/disk/timeshift-btrfs/snapshots/$1/info.json" <(printf '%s' "$2"); }
+# The disk with S1 on it and, if $1 is given, the snapshot a restore of S1 moved
+# @ into, with $1 for its flag.
+new_disk() {
+    rm -rf "$WORK/disk"
+    mkdir -p "$WORK/disk/@" "$WORK/disk/@home"
+    snapshot "$S1_SNAPSHOT" "$(info_json "$S1_JSON" false)"
+    if [[ -n ${1:-} ]]; then snapshot "$MOVED_SNAPSHOT" "$(info_json "$MOVED_JSON" "$1")"; fi
+}
+
+# $1: a number, $2: its root directory, $3: its working directory.
+process() { mkdir "$WORK/proc/$1"; ln -s "$2" "$WORK/proc/$1/root"; ln -s "$3" "$WORK/proc/$1/cwd"; }
+
+restart_medium() { : > "$WORK/mounted"; rm -f "$RESTORED"; }
+
+clear_records() { for record in dialogs reboots system terminal; do : > "$WORK/$record"; done; }
+read_records() {
+    DIALOGS="$(cat "$WORK/dialogs")"
+    REBOOTS="$(cat "$WORK/reboots")"
+    SYSTEM="$(cat "$WORK/system")"
+    TERMINAL="$(cat "$WORK/terminal")"
+}
+
+# $1: a function of the block, $2: the answer its dialog gets, y or n. The
+# filesystem is ROOT_FSTYPE. With SED_FAILS set, sed -i fails.
+export ROOT_FSTYPE=btrfs
+ask() {
+    export ANSWER="$2"
+    clear_records
+    OUT="$(
+        PATH="${SED_FAILS:+$WORK/bin-sed:}$WORK/bin:$PATH"
+        # shellcheck disable=SC2034 # all three are read by the block eval'd below
+        FSTYPE="$ROOT_FSTYPE" DEVICE_NAME=/dev/vda4 TIMESHIFT_LIVE_FLAGS="$LIVE_LIB"
+        eval "$RESTORE_BLOCK"
+        "$1"
+        echo "[returned $?]"
+    )"
+    read_records
+}
+
+echo
+echo "== the shell is left after a restore =="
+restart_medium; new_disk true
+echo "$MOVED" > "$WORK/mounted"
+ask offer_reboot_after_restore n
+has "a reboot is offered" "$DIALOGS" "Remove the medium and reboot now?"
+has "and said to be needed before the next entry" "$DIALOGS" "needed before the rescue system can be entered again"
+hasnot "with no word of another restore, as the flag is cleared" "$DIALOGS" "Another restore"
+has "in a box that fits the text" "$DIALOGS" "reboot now? 9 64"
+[[ -z $REBOOTS ]] && ok "none happens when it is declined" || no "none happens when it is declined"
+ask offer_reboot_after_restore y
+has "and one when it is accepted" "$REBOOTS" "reboot"
+# Where a snapshot is still marked live once the flags are cleared, another
+# restore before the reboot would still delete the system on the disk. Here
+# that is a mark clear_live_flags leaves as it is, see "the flag live" below.
+new_disk true; snapshot boolean '{"comments":"x","live": true,"type":"btrfs"}'
+ask offer_reboot_after_restore n
+has "where a snapshot stays marked live, the question says what another restore would do" "$DIALOGS" \
+    "Another restore before the reboot would delete the system on the disk."
+has "and still offers the reboot" "$DIALOGS" "Remove the medium and reboot now?"
+# One line more, which a box of the former height would cut off, the question
+# with it.
+has "in a box one line taller" "$DIALOGS" "reboot now? 10 64"
+
+echo
+echo "== another entry before the reboot =="
+# It would mount the new @, which becomes active only with the reboot. While the
+# snapshot the old one was moved to is marked live, Timeshift takes it for the
+# running system, deletes the new @ with the next restore, and with it the
+# system it runs in: no @ is left, and the disk does not boot.
+new_disk false
+ask refuse_entry_until_reboot n
+has "there is no shell to enter" "$OUT" "[returned 0]"
+has "the dialog says what is needed first" "$DIALOGS" "a reboot is needed"
+has "and why" "$DIALOGS" "a reboot is needed: only then does the restored snapshot become active."
+hasnot "with no word of another restore, as the flag is cleared" "$DIALOGS" "another restore"
+[[ -z $REBOOTS ]] && ok "which can be declined" || no "which can be declined"
+ask refuse_entry_until_reboot y
+has "or accepted at once" "$REBOOTS" "reboot"
+# Timeshift does not look at the mounts, so this would end the same way.
+: > "$WORK/mounted"
+ask refuse_entry_until_reboot n
+has "unmounting /mnt by hand does not open the shell" "$OUT" "[returned 0]"
+# On the first console the shell of the restore is still open, and nothing has
+# been asked yet, so the flag is still set.
+restart_medium; new_disk true
+echo "$MOVED" > "$WORK/mounted"
+ask refuse_entry_until_reboot n
+has "nor does logging in on a second console" "$OUT" "[returned 0]"
+# Whoever is refused there may decline and switch off later, or take the reboot
+# offered, and a snapshot made while the clock was ahead keeps the flag through
+# either. Cleared, it lets a restore in the shell still open move the new @
+# into a snapshot of its own instead of deleting it.
+has "the flag is cleared, though the answer is no" "$(info "$MOVED_SNAPSHOT")" '"live" : "false"'
+before "before the question" "$SYSTEM" "mount --mkdir -o subvolid=5" "dialog --yesno"
+new_disk true
+ask refuse_entry_until_reboot y
+has "and when the answer is the reboot" "$(info "$MOVED_SNAPSHOT")" '"live" : "false"'
+# Should a snapshot stay marked live, the refusal says instead what another
+# restore would do: because the top level cannot be mounted, or because of a
+# mark clear_live_flags leaves as it is, see "the flag live" below.
+new_disk true
+export TOP_FAILS=1
+ask refuse_entry_until_reboot n
+unset TOP_FAILS
+has "where the flag cannot be cleared, the refusal says that another restore would delete the system" "$DIALOGS" \
+    "a reboot is needed: without it, another restore would delete the system on the disk."
+hasnot "in place of the reason" "$DIALOGS" "only then"
+new_disk; snapshot boolean '{"comments":"x","live": true,"type":"btrfs"}'
+ask refuse_entry_until_reboot n
+has "and where a snapshot stays marked live" "$DIALOGS" "without it, another restore would delete the system on the disk."
+
+echo
+echo "== the flag live =="
+# Timeshift takes a snapshot marked live for the one the running system runs
+# from, and the @ in its place for one restored and never started, which the
+# next restore deletes. It takes the mark back once the snapshot is older than
+# the last boot by the clock, so a clock that was ahead at the restore keeps it
+# through the reboot.
+new_disk true
+ask clear_live_flags n
+is "$MOVED_SNAPSHOT" "$(info_json "$MOVED_JSON" false)" \
+    && ok "the snapshot of a restore is no longer marked live, and nothing else of it changes" \
+    || no "the snapshot of a restore is no longer marked live, and nothing else of it changes"
+is "$S1_SNAPSHOT" "$(info_json "$S1_JSON" false)" && ok "any other is left as it is" || no "any other is left as it is"
+has "the top level of the filesystem is mounted for it" "$SYSTEM" "mount --mkdir -o subvolid=5 /dev/vda4 $BTRFS_TOP"
+has "and unmounted afterwards" "$SYSTEM" "umount $BTRFS_TOP"
+has "and the flags count as cleared" "$OUT" "[returned 0]"
+# json-glib puts a space on either side of the colon. Should that change one
+# day, the flag is still found.
+snapshot compact '{"comments":"x","live":"true","type":"btrfs"}'
+ask clear_live_flags n
+has "without the spaces it is cleared all the same" "$(info compact)" '"live":"false"'
+has "and counts as cleared" "$OUT" "[returned 0]"
+# A mark that is not the string Timeshift writes today is left as it is, and
+# the snapshot is taken for one still marked live, so that the dialogs say what
+# another restore would do. Timeshift reads no other form as live, but whatever
+# form the mark may take one day, it is not mistaken for a cleared one. Key and
+# value on lines of their own are JSON as well, if written by nobody known.
+for form in '"live": true' '"live" : "True"' $'"live" :\n    "true"'; do
+    case $form in
+        *True*)  name="the string in another case" ;;
+        *$'\n'*) name="key and value on lines of their own" ;;
+        *)       name="a JSON boolean" ;;
+    esac
+    new_disk; snapshot other "{\"comments\":\"x\",$form,\"type\":\"btrfs\"}"
+    ask clear_live_flags n
+    has "$name: is left as it is" "$(info other)" "$form"
+    has "$name: and counts as still marked live" "$OUT" "[returned 1]"
+done
+# Nothing to clear is nothing that failed: a filesystem without snapshots.
+new_disk; rm -r "$WORK/disk/timeshift-btrfs"
+ask clear_live_flags n
+has "where there are no snapshots, the flags count as cleared" "$OUT" "[returned 0]"
+# An info.json that cannot be read, as on a damaged disk, which is what a rescue
+# system is there for: whatever it holds, it cannot be taken for cleared. A
+# directory in its place stands for it, as root, who runs these tests in
+# build.sh, reads any file.
+new_disk; mkdir -p "$WORK/disk/timeshift-btrfs/snapshots/unreadable/info.json"
+ask clear_live_flags n
+has "an info.json that cannot be read counts as still marked live" "$OUT" "[returned 1]"
+# No flag is cleared on a top level that cannot be mounted, nor by a sed that
+# cannot rewrite the file, as on a filesystem that has turned read-only. A top
+# level that cannot be unmounted again does not undo the flags cleared on it.
+for failure in TOP_FAILS SED_FAILS TOP_STAYS; do
+    export "$failure"=1
+    new_disk true
+    ask clear_live_flags n
+    unset "$failure"
+    if [[ $failure == TOP_STAYS ]]; then
+        has "$failure: the flags count as cleared" "$OUT" "[returned 0]"
+    else
+        has "$failure: the flags count as not cleared" "$OUT" "[returned 1]"
+    fi
+done
+# Timeshift marks only snapshots of btrfs live.
+for fstype in ext4 xfs zfs_member; do
+    ROOT_FSTYPE=$fstype ask clear_live_flags n
+    hasnot "$fstype: nothing is mounted for it" "$SYSTEM" "subvolid=5"
+    has "$fstype: and nothing counts as failed" "$OUT" "[returned 0]"
+done
+
+echo
+echo "== what an earlier entry left at /mnt =="
+# Mounted again on top of itself, @ cannot be moved, and Timeshift gives up the
+# restore with "Device or resource busy".
+restart_medium; echo /@ > "$WORK/mounted"
+ask unmount_earlier_entry n
+has "it is unmounted" "$SYSTEM" "umount -R /mnt"
+[[ ! -s $WORK/mounted ]] && ok "and nothing is left there" || no "and nothing is left there: $(cat "$WORK/mounted")"
+restart_medium
+ask unmount_earlier_entry n
+hasnot "where nothing is mounted, nothing is unmounted" "$SYSTEM" "umount"
+# Every process in the shell of a rescue system still open on another console
+# has its working directory in /mnt, and the shell itself has /mnt exactly, as
+# chroot changes into the new root, which /proc shows from outside as /mnt.
+# umount -R would take whatever is not busy away from under it, /proc and /boot
+# among them, before it stops at the first mount that is.
+process 1 / /
+process 4711 /mnt /mnt
+restart_medium; echo /@ > "$WORK/mounted"
+ask unmount_earlier_entry n
+hasnot "it stays while a shell is open in there on another console" "$SYSTEM" "umount"
+rm -r "$WORK/proc/4711"
+process 4712 / /mnt/home
+restart_medium; echo /@ > "$WORK/mounted"
+ask unmount_earlier_entry n
+hasnot "or while a shell of the live system has changed into it" "$SYSTEM" "umount"
+rm -r "$WORK/proc/4712"
+restart_medium; echo /@ > "$WORK/mounted"
+ask unmount_earlier_entry n
+has "a process anywhere else does not keep it" "$SYSTEM" "umount -R /mnt"
+rm -r "$WORK/proc/1"
+# On ZFS the root dataset is mounted right after the pool is imported, and
+# zfs mount -a, which is all a later entry runs, does not mount it: unmounted,
+# the next entry would end in "Mounting failed!".
+restart_medium; echo / > "$WORK/mounted"
+ROOT_FSTYPE=zfs_member ask unmount_earlier_entry n
+hasnot "on ZFS it stays" "$SYSTEM" "umount"
+
+# The block holds neither the calls nor set -e, which ends the script at a shell
+# left with an error unless that is taken care of. So the script runs as a whole
+# as well, sourced as run-ditana-installer.sh does it and on a terminal, which
+# script provides. It is a copy that has a directory of this test in the place
+# of /mnt.
+sed "s|/mnt|$WORK/mnt|g" "$RESCUE" > "$WORK/rescue.sh"
+mkdir -p "$WORK/mnt/root"
+printf 'source "%s"\nexit 0\n' "$WORK/rescue.sh" > "$WORK/wrapper"
+
+# $1: the filesystem, $2: what is done in the shell, restore or nothing, $3: the
+# status it is left with, $4: the answer a dialog gets. With SED_FAILS set,
+# sed -i fails.
+enter() {
+    export ROOT_FSTYPE="$1" SHELL_DOES="$2" LEFT_WITH="$3" ANSWER="$4"
+    clear_records
+    PATH="${SED_FAILS:+$WORK/bin-sed:}$WORK/bin:$PATH" SHELL=/bin/sh DIAGNOSE_BOOT="$WORK/none" DIAGNOSIS_MEDIUM="$MEDIUM_LIB" \
+        TIMESHIFT_LIVE_FLAGS="$LIVE_LIB" script -qec "bash '$WORK/wrapper'" /dev/null < /dev/null > /dev/null 2>&1
+    STATUS=$?
+    read_records
+}
+
+echo
+echo "== rescue.sh as a whole, with a restore =="
+restart_medium; new_disk
+enter btrfs restore 1 n
+has "it asks even when the shell is left with an error" "$DIALOGS" "Remove the medium and reboot now?"
+[[ $TERMINAL == foreground ]] && ok "on the terminal, which the shell has not given back" \
+    || no "on the terminal, which the shell has not given back: dialog is in the ${TERMINAL:-unknown}"
+[[ $STATUS -eq 1 ]] && ok "and still ends with that status" || no "and still ends with that status, not with $STATUS"
+has "the snapshot of the restore is no longer marked live" "$(info "$MOVED_SNAPSHOT")" '"live" : "false"'
+before "by the time of the question" "${SYSTEM#*arch-chroot}" "mount --mkdir -o subvolid=5" "dialog --yesno A Timeshift snapshot was restored"
+enter btrfs nothing 0 n
+has "the next entry is refused" "$DIALOGS" "a reboot is needed"
+hasnot "before the system is mounted" "$SYSTEM" "mount -o subvol=@"
+hasnot "and no shell opens" "$SYSTEM" "arch-chroot"
+# Taken at once, the reboot may end the script before anything that follows it.
+restart_medium; new_disk
+enter btrfs restore 0 y
+has "the flag is cleared when the answer is a reboot as well" "$(info "$MOVED_SNAPSHOT")" '"live" : "false"'
+
+echo
+echo "== a restore in a shell still open on another console =="
+# That shell runs in the snapshot the restore moved @ into, which Timeshift
+# marked live, and on whatever is mounted at /mnt. Its working directory is
+# /mnt itself, the root chroot changed into.
+restart_medium; new_disk true
+echo "$MOVED" > "$WORK/mounted"
+process 4711 "$WORK/mnt" "$WORK/mnt"
+enter btrfs nothing 0 n
+has "the entry is refused" "$DIALOGS" "a reboot is needed"
+hasnot "nothing is unmounted" "$SYSTEM" "umount -R"
+# With the flag cleared, a restore in that shell moves the new @ into a
+# snapshot of its own instead of deleting it, and the reboot the refusal offers
+# starts without the flag.
+has "and the flag is cleared all the same" "$(info "$MOVED_SNAPSHOT")" '"live" : "false"'
+rm -r "$WORK/proc/4711"
+# The console was ended before the rescue system there could ask, as a restart
+# of its getty from another console does: no process is left in there, and
+# nothing was noted in /run. There is nothing but the mount to go by.
+restart_medium; new_disk true
+echo "$MOVED" > "$WORK/mounted"
+enter btrfs nothing 0 n
+has "once that console has ended, the entry is still refused" "$DIALOGS" "a reboot is needed"
+hasnot "as nothing is unmounted before the check" "$SYSTEM" "umount -R"
+
+echo
+echo "== a start of the medium after a restore with the clock ahead =="
+# Made an hour later than it was, the snapshot of that restore is taken for the
+# running system through a reboot within the hour, and the next restore would
+# delete @. That restore ran in the installed system, or in a rescue system of
+# an older medium, which left the flag as it was.
+restart_medium; new_disk true
+enter btrfs nothing 0 n
+has "the entry clears the flag" "$(info "$MOVED_SNAPSHOT")" '"live" : "false"'
+before "before the shell" "$SYSTEM" "mount --mkdir -o subvolid=5" "arch-chroot"
+
+echo
+echo "== the flag cannot be cleared =="
+# The rescue system goes on regardless: on entry the shell follows, and on
+# leaving, which runs under set -e, the question and the status of the shell.
+# The question says what another restore before the reboot would do, unless
+# the flags are cleared after all, as they are when only the top level stays
+# mounted.
+for failure in TOP_FAILS SED_FAILS TOP_STAYS; do
+    export "$failure"=1
+    restart_medium; new_disk true
+    enter btrfs nothing 3 n
+    [[ $SYSTEM == *"arch-chroot $WORK/mnt"* && $STATUS -eq 3 ]] && ok "$failure: on entry the shell opens" \
+        || no "$failure: on entry the shell opens (status $STATUS)"
+    if [[ $failure != TOP_STAYS ]]; then
+        has "$failure: and the flag is as it was" "$(info "$MOVED_SNAPSHOT")" '"live" : "true"'
+    fi
+    restart_medium
+    enter btrfs restore 3 n
+    has "$failure: on leaving the reboot is asked for" "$DIALOGS" "Remove the medium and reboot now?"
+    if [[ $failure != TOP_STAYS ]]; then
+        has "$failure: with what another restore would do" "$DIALOGS" "Another restore before the reboot would delete the system on the disk."
+    else
+        hasnot "$failure: with no word of another restore" "$DIALOGS" "Another restore"
+    fi
+    [[ $STATUS -eq 3 ]] && ok "$failure: and the status is that of the shell" || no "$failure: and the status is that of the shell, not $STATUS"
+    unset "$failure"
+done
+
+echo
+echo "== rescue.sh as a whole, without one =="
+for fstype in btrfs ext4 xfs zfs_member; do
+    restart_medium
+    shells=0 asked=""
+    for _ in 1 2; do
+        enter "$fstype" nothing 3 y
+        [[ $SYSTEM == *"arch-chroot $WORK/mnt"* ]] && shells=$((shells + 1))
+        asked+="$DIALOGS"
+    done
+    [[ $shells -eq 2 ]] && ok "$fstype: both entries open the shell" || no "$fstype: both entries open the shell, not $shells of them"
+    [[ -z $asked ]] && ok "$fstype: nothing is asked" || no "$fstype: nothing is asked, but: $asked"
+    [[ $STATUS -eq 3 ]] && ok "$fstype: the status is that of the shell" || no "$fstype: the status is that of the shell, not $STATUS"
+    # The second entry finds at /mnt what the first left there.
+    case $fstype in
+        zfs_member) hasnot "$fstype: what the first entry left stays" "$SYSTEM" "umount -R" ;;
+        btrfs)      before "$fstype: the second entry unmounts it before it mounts" "$SYSTEM" "umount -R $WORK/mnt" "mount -o subvol=@," ;;
+        *)          before "$fstype: the second entry unmounts it before it mounts" "$SYSTEM" "umount -R $WORK/mnt" "mount /dev/vda4 " ;;
+    esac
+    if [[ $fstype != zfs_member ]]; then
+        [[ $(wc -l < "$WORK/mounted") -eq 1 ]] && ok "$fstype: so the system is mounted once" \
+            || no "$fstype: so the system is mounted once, not $(wc -l < "$WORK/mounted") times"
+    fi
+done
+
+echo
+echo "== an entry while a shell is open in there on another console =="
+# What the first entry left stays, as it did before: @ is mounted twice then,
+# and a restore gives up with "Device or resource busy", but nothing is taken
+# away from under the other shell.
+restart_medium
+enter btrfs nothing 0 n
+process 4711 "$WORK/mnt" "$WORK/mnt"
+enter btrfs nothing 0 n
+hasnot "nothing is unmounted" "$SYSTEM" "umount -R"
+[[ $SYSTEM == *"arch-chroot $WORK/mnt"* ]] && ok "and the shell opens" || no "and the shell opens"
+rm -r "$WORK/proc/4711"
+# Read from the real /proc: a shell of the live system that has changed into it.
+(cd "$WORK/mnt/root" && exec sleep 600) &
+holder=$!
+for _ in {1..200}; do [[ $(readlink "/proc/$holder/cwd") == "$WORK/mnt/root" ]] && break; sleep 0.01; done
+PROC_DIR=/proc enter btrfs nothing 0 n
+kill "$holder"; wait "$holder" 2> /dev/null
+hasnot "nor while a shell of the live system has changed into it, as /proc tells" "$SYSTEM" "umount -R"
+PROC_DIR=/proc enter btrfs nothing 0 n
+has "once it has left, the next entry unmounts it" "$SYSTEM" "umount -R $WORK/mnt"
+
+echo
+echo "== the reboot run-ditana-installer.sh forces while something is mounted =="
+# Declined, the rescue system is not entered, and whatever an earlier entry left
+# mounted makes the wrapper reboot before the installer starts. The shell of a
+# restore may still be open there on another console, with the flag still set,
+# which a snapshot made while the clock was ahead keeps through the reboot. The
+# wrapper runs as a whole, from a directory that holds the library as /root
+# does on the medium, and dialog answers no to the rescue system.
+mkdir "$WORK/root"
+ln -s "$LIVE_LIB" "$WORK/root/timeshift-live-flags.sh"
+# $1: the filesystem.
+installer() {
+    export ROOT_FSTYPE="$1" ANSWER=n
+    clear_records
+    # Its stderr would carry nothing but the report of the shell that the
+    # stand-in for reboot killed the wrapper.
+    (
+        cd "$WORK/root" || exit 1
+        PATH="$WORK/bin:$PATH" TERM=dumb CMDLINE_FILE="$WORK/none" CONFIG_DEVICE="$WORK/none" ROOT_ANSWER_FILE="$WORK/none" \
+            timeout 20 bash "$INSTALLER" < /dev/null > /dev/null 2>&1
+    ) 2> /dev/null
+    read_records
+}
+restart_medium; new_disk true; echo "$MOVED" > "$WORK/mounted"
+installer btrfs
+has "the wrapper says why it reboots" "$DIALOGS" "Unexpected filesystems are mounted"
+has "and reboots" "$REBOOTS" "reboot"
+has "the flag is cleared before" "$(info "$MOVED_SNAPSHOT")" '"live" : "false"'
+before "even before the message, as whoever reads it may switch off instead" "$SYSTEM" \
+    "mount --mkdir -o subvolid=5 /dev/vda4 $BTRFS_TOP" "dialog --msgbox"
+export TOP_FAILS=1
+restart_medium; new_disk true; echo "$MOVED" > "$WORK/mounted"
+installer btrfs
+unset TOP_FAILS
+has "should that fail, the reboot follows all the same" "$REBOOTS" "reboot"
 
 echo
 echo "--- $pass passed, $fail failed"
